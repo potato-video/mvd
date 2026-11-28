@@ -940,6 +940,19 @@ offered.
   have made reading through: the same `init.mp4`, the same timestamps to
   the millisecond MKV keeps them to (`TestRemuxStartsAgain`). The page's
   resume point (`&start=`) starts it at the right segment to begin with.
+- **Without a decoder:** MKV keeps only when each frame is shown, and
+  with B-frames ffmpeg works out when each is decoded from how deeply the
+  stream reorders frames, which it learns by decoding a few at the start.
+  OpenWRT's ffmpeg has no H.264 or HEVC decoder (they're patented), so it
+  learns only that there are B-frames, gets the decode times wrong with
+  x264's B-pyramid, and the result won't play. So when `ffmpeg -decoders`
+  has none for the codec, the `setts` bitstream filter sets them from the
+  frame rate: frame N is decoded four frames before the first frame's time
+  plus N frames, which is never after it's shown for reordering up to four
+  deep, and the same whichever keyframe ffmpeg starts at
+  (`TestRemuxRetimed`). `pts=PTS` keeps the file's own display times,
+  which `setts` would otherwise set to the decode times as they came in.
+  It assumes a constant frame rate, as nearly every film and episode has.
 - **Not too far ahead:** ffmpeg is paused (`SIGSTOP`) once it's two minutes
   past the segment last asked for, and carried on at one minute, and
   segments more than two minutes behind are deleted. So it writes a few

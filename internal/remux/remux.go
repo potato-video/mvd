@@ -33,7 +33,8 @@ import (
 type Source struct {
 	Path  string
 	Audio int
-	HEVC  bool // tagged hvc1, which Apple wants, in place of MKV's none
+	Codec string // the video's: h264, hevc (tagged hvc1, which Apple wants, in place of MKV's none)
+	FPS   string // its frame rate, "24000/1001", for timing it without a decoder
 }
 
 func (s Source) key() string { return s.Path + "\x00" + strconv.Itoa(s.Audio) }
@@ -55,6 +56,10 @@ type Manager struct {
 	cur *session
 
 	inputArgs []string // for tests: "-readrate", to slow it down
+
+	decodersOnce sync.Once
+	decoders     map[string]bool // the video codecs this ffmpeg can decode in software
+	setts        bool            // whether it has the setts bitstream filter
 }
 
 // New makes a manager for ffmpeg at path, keeping its segments in dir,
@@ -324,8 +329,11 @@ func (s *session) start(n int) error {
 		args = append(args, "-map", "0:a:"+strconv.Itoa(s.src.Audio))
 	}
 	args = append(args, "-c", "copy")
-	if s.src.HEVC {
+	if s.src.Codec == "hevc" {
 		args = append(args, "-tag:v", "hvc1")
+	}
+	if f := s.m.retime(s.src); f != "" {
+		args = append(args, "-bsf:v", f)
 	}
 	args = append(args, "-copyts", "-avoid_negative_ts", "disabled",
 		"-f", "hls", "-hls_segment_type", "fmp4", "-hls_time", "0.001", // a segment at every keyframe
@@ -361,6 +369,53 @@ func (s *session) start(n int) error {
 	}()
 	s.run = r
 	return nil
+}
+
+// MKV keeps when each frame is shown, not when it's decoded, and with
+// B-frames the two differ. ffmpeg works the decode times out from how far
+// the stream reorders frames, which it learns by decoding a few at the
+// start. Without a decoder for the codec (OpenWRT's ffmpeg has no H.264 or
+// HEVC decoder, which are patented) it learns only that there are
+// B-frames, not how deep, and with x264's B-pyramid gets them wrong: the
+// result won't play. So then the decode times are set from the frame rate:
+// frame N is decoded at the first frame's time plus N-4 frames, which is
+// never after it's shown for a reorder depth of up to 4, and is the same
+// whichever keyframe ffmpeg starts at, for a constant frame rate.
+const reorderFrames = 4
+
+// retime is the setts filter that sets src's decode times, "" when ffmpeg
+// can time it itself (or it can't be done).
+func (m *Manager) retime(src Source) string {
+	m.decodersOnce.Do(func() {
+		m.decoders = map[string]bool{}
+		out, _ := exec.Command(m.FFmpeg, "-hide_banner", "-decoders").Output()
+		for _, line := range strings.Split(string(out), "\n") {
+			if f := strings.Fields(line); len(f) >= 2 && strings.HasPrefix(f[0], "V") {
+				m.decoders[f[1]] = true // h264, not h264_v4l2m2m
+			}
+		}
+		bsfs, _ := exec.Command(m.FFmpeg, "-hide_banner", "-bsfs").Output()
+		m.setts = strings.Contains("\n"+string(bsfs), "\nsetts\n")
+	})
+	if (src.Codec != "h264" && src.Codec != "hevc") || m.decoders[src.Codec] {
+		return ""
+	}
+	num, den, ok := strings.Cut(src.FPS, "/")
+	if !m.setts || !ok || atoi(num) <= 0 || atoi(den) <= 0 {
+		log.Printf("mvd: remux of %s: this ffmpeg can't decode %s, so it may get B-frames' timing wrong", filepath.Base(src.Path), src.Codec)
+		return ""
+	}
+	// pts=PTS: setts sets both, the display times to the decode times as
+	// they came in unless told to keep them.
+	return fmt.Sprintf("setts=pts=PTS:dts=STARTPTS+floor((N-%d)*%s/(%s*TB)+0.5)", reorderFrames, den, num)
+}
+
+func atoi(s string) int {
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 // watch keeps the session in step every so often: counts what ffmpeg has

@@ -165,18 +165,22 @@ func TestPlaylist(t *testing.T) {
 
 // clip makes a real MKV of secs seconds with a keyframe every second, and
 // AAC audio, when ffmpeg is installed.
-func clip(t *testing.T, secs int) string {
+func clip(t *testing.T, secs int) string { return clipWith(t, secs, "-bf", "2") }
+
+// clipWith is clip with other x264 options.
+func clipWith(t *testing.T, secs int, x264 ...string) string {
 	t.Helper()
 	if FFmpeg() == "" {
 		t.Skip("needs ffmpeg")
 	}
 	p := filepath.Join(t.TempDir(), "clip.mkv")
 	d := strconv.Itoa(secs)
-	out, err := exec.Command("ffmpeg", "-v", "error", "-y",
-		"-f", "lavfi", "-i", "testsrc2=s=160x120:r=24000/1001:d="+d,
-		"-f", "lavfi", "-i", "sine=f=440:r=48000:d="+d,
-		"-c:v", "libx264", "-preset", "ultrafast", "-g", "24", "-bf", "2",
-		"-c:a", "aac", "-f", "matroska", p).CombinedOutput()
+	args := append([]string{"-v", "error", "-y",
+		"-f", "lavfi", "-i", "testsrc2=s=160x120:r=24000/1001:d=" + d,
+		"-f", "lavfi", "-i", "sine=f=440:r=48000:d=" + d},
+		append(append([]string{"-c:v", "libx264", "-preset", "ultrafast", "-g", "24"}, x264...),
+			"-c:a", "aac", "-f", "matroska", p)...)
+	out, err := exec.Command("ffmpeg", args...).CombinedOutput()
 	if err != nil {
 		t.Fatalf("ffmpeg: %v\n%s", err, out)
 	}
@@ -295,6 +299,97 @@ func TestRemuxStartsAgain(t *testing.T) {
 	}
 	if _, err := again.File(context.Background(), src, "me", "junk"); err == nil {
 		t.Error("not a segment")
+	}
+}
+
+// Without a decoder for the video (the router's ffmpeg), the decode times
+// come from the frame rate: never after a frame's shown, always going up,
+// and the same starting again as reading through. B-pyramid, as x264 does
+// by default, is what ffmpeg gets wrong on its own there.
+func TestRemuxRetimed(t *testing.T) {
+	p := clipWith(t, 20, "-bf", "3", "-x264-params", "b-pyramid=normal")
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		t.Skip("needs ffprobe")
+	}
+	src := Source{Path: p, Audio: 0, Codec: "h264", FPS: "24000/1001"}
+	noDecoder := func(m *Manager) {
+		m.decodersOnce.Do(func() {})
+		m.decoders, m.setts = map[string]bool{}, true
+	}
+	seg := func(m *Manager, t0 float64, name string) string {
+		t.Helper()
+		if _, err := m.Playlist(src, "me", t0, "/", ""); err != nil {
+			t.Fatal(err)
+		}
+		init, err := m.File(context.Background(), src, "me", "init.mp4")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := m.File(context.Background(), src, "me", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return packets(t, init, f)
+	}
+	through := newManager(t)
+	noDecoder(through)
+	if f := through.retime(src); !strings.HasPrefix(f, "setts=pts=PTS:dts=STARTPTS+floor((N-4)*1001/(24000*TB)") {
+		t.Fatalf("filter: %q", f)
+	}
+	a := seg(through, 0, "00012.m4s")
+	through.Stop()
+	again := newManager(t)
+	noDecoder(again)
+	b := seg(again, 12.1, "00012.m4s")
+	// The video is the same. With decode times this much earlier than
+	// they're shown, reading through puts a little audio from before the
+	// keyframe in its segment, which starting again at the keyframe
+	// doesn't read: the audio's the same from where it starts.
+	kind := func(list, k string) string {
+		var out []string
+		for _, line := range strings.Split(strings.TrimSpace(list), "\n") {
+			if strings.HasPrefix(line, k+",") {
+				out = append(out, line)
+			}
+		}
+		return strings.Join(out, "\n")
+	}
+	va, vb, aa, ab := kind(a, "0"), kind(b, "0"), kind(a, "1"), kind(b, "1")
+	if !samePackets(va, vb) {
+		t.Errorf("video reading through:\n%s\nstarting again:\n%s", va, vb)
+	}
+	al, bl := strings.Split(aa, "\n"), strings.Split(ab, "\n")
+	if len(bl) == 0 || len(bl) > len(al) || len(al)-len(bl) > 8 || !samePackets(strings.Join(al[len(al)-len(bl):], "\n"), ab) {
+		t.Errorf("audio reading through:\n%s\nstarting again:\n%s", aa, ab)
+	}
+	last, lastPTS, reordered := -1.0, -1.0, false
+	for _, line := range strings.Split(strings.TrimSpace(a), "\n") {
+		f := strings.Split(line, ",")
+		if f[0] != "0" {
+			continue
+		}
+		pts, _ := strconv.ParseFloat(f[1], 64)
+		dts, _ := strconv.ParseFloat(f[2], 64)
+		if dts > pts+0.0005 || dts <= last {
+			t.Errorf("video packet decoded at %v, shown at %v, after %v", dts, pts, last)
+		}
+		reordered = reordered || pts < lastPTS
+		last, lastPTS = dts, pts
+	}
+	// The display times are the file's own, B-frames and all.
+	if !reordered {
+		t.Errorf("no B-frames shown out of order:\n%s", va)
+	}
+
+	// With a decoder, ffmpeg's own times stand.
+	m := newManager(t)
+	m.decodersOnce.Do(func() {})
+	m.decoders = map[string]bool{"h264": true}
+	if f := m.retime(src); f != "" {
+		t.Errorf("with a decoder: %q", f)
+	}
+	if f := m.retime(Source{Codec: "av1", FPS: "24/1"}); f != "" {
+		t.Errorf("AV1: %q", f)
 	}
 }
 

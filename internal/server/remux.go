@@ -142,7 +142,7 @@ func (sv *Server) remuxFile(w http.ResponseWriter, r *http.Request) {
 	for _, t := range mf.Tracks {
 		switch {
 		case t.Kind == "video" && !video:
-			video, src.HEVC = true, t.Codec == "hevc"
+			video, src.Codec, src.FPS = true, t.Codec, t.FPS
 		case t.Kind == "audio":
 			if n == audio {
 				src.Audio = audio
