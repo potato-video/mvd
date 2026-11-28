@@ -19,6 +19,7 @@ import (
 type Index struct {
 	Keyframes []float64
 	Duration  float64
+	Ticks     int64 // its timestamps' ticks a second (1000 for MKV's usual ms), 0 when a tick isn't a whole fraction of one
 }
 
 // ErrNoIndex is a file with no Cues for its video, which can't be listed
@@ -213,6 +214,9 @@ func readIndex(f io.ReadSeeker) (*Index, error) {
 	}
 
 	ix := &Index{Duration: duration * float64(scale) / 1e9}
+	if scale > 0 && 1e9%scale == 0 {
+		ix.Ticks = 1e9 / scale
+	}
 	for _, p := range children(cues, idCuePoint) {
 		t, mine := int64(-1), false
 		for _, e := range elements(p) {

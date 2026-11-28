@@ -14,10 +14,12 @@
 package remux
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -90,14 +92,17 @@ type session struct {
 	used    time.Time // when it was last asked for anything
 	failed  error     // set when ffmpeg can't do this file
 	stopped bool
+	init    bool // init.mp4 is in place, whole
 }
 
 // run is one ffmpeg, from one segment on.
 type run struct {
 	cmd     *exec.Cmd
-	from    int  // the segment it started at
-	made    int  // the last segment it has finished
-	paused  bool // stopped with SIGSTOP, for being far enough ahead
+	from    int   // the segment it started at
+	made    int   // the last segment it has finished
+	listed  int   // the last segment of ffmpeg's playlist checked against ours
+	read    int64 // how far into ffmpeg's playlist that is
+	paused  bool  // stopped with SIGSTOP, for being far enough ahead
 	exited  chan struct{}
 	err     error // how it exited, once exited is closed
 	killing atomic.Bool
@@ -266,11 +271,15 @@ func (s *session) file(ctx context.Context, n int) (string, error) {
 			s.mu.Unlock()
 			return "", os.ErrNotExist
 		}
-		if _, err := os.Stat(path); err == nil {
-			s.mu.Unlock()
-			return path, nil
-		}
 		r := s.run
+		if _, err := os.Stat(path); err == nil {
+			// Not one ffmpeg's playlist says is somewhere else.
+			if r == nil || n <= r.listed || n < r.from || s.checked(r) {
+				s.mu.Unlock()
+				return path, nil
+			}
+			continue
+		}
 		var coming bool
 		switch {
 		case r == nil || r.done():
@@ -319,6 +328,7 @@ func (s *session) start(n int) error {
 	for _, t := range tmps {
 		os.Remove(t)
 	}
+	os.Remove(filepath.Join(s.dir, "ffmpeg.m3u8")) // the last run's, read from the start
 	args := []string{"-nostdin", "-hide_banner", "-loglevel", "error"}
 	if n > 0 {
 		args = append(args, "-seek_timestamp", "1", "-ss", strconv.FormatFloat(s.ix.seekTo(n), 'f', 3, 64))
@@ -332,19 +342,26 @@ func (s *session) start(n int) error {
 	if s.src.Codec == "hevc" {
 		args = append(args, "-tag:v", "hvc1")
 	}
-	if f := s.m.retime(s.src); f != "" {
+	segOpts := "movflags=+frag_discont"
+	if f := s.m.retime(s.src, s.ix.Ticks); f != "" {
+		// setts's TB is the MKV's time base, but ffmpeg 5.1 gives it packets
+		// in the MP4's, which the MP4 muxer picks itself (1/16000 for
+		// 1/1000): they must be the same, or a frame's 16 times too short.
 		args = append(args, "-bsf:v", f)
+		segOpts += ":video_track_timescale=" + strconv.FormatInt(s.ix.Ticks, 10)
 	}
 	args = append(args, "-copyts", "-avoid_negative_ts", "disabled",
 		"-f", "hls", "-hls_segment_type", "fmp4", "-hls_time", "0.001", // a segment at every keyframe
 		"-hls_list_size", "0", "-hls_playlist_type", "event", "-hls_flags", "temp_file",
 		"-start_number", strconv.Itoa(n),
-		"-hls_segment_options", "movflags=+frag_discont",
-		"-hls_fmp4_init_filename", "init.mp4",
+		"-hls_segment_options", segOpts,
+		// ffmpeg makes this when it starts and writes it when the first
+		// segment's done: watch moves it to init.mp4 then.
+		"-hls_fmp4_init_filename", "ffmpeg-init.mp4",
 		"-hls_segment_filename", filepath.Join(s.dir, "%05d.m4s"),
 		filepath.Join(s.dir, "ffmpeg.m3u8"))
 	cmd := exec.Command(s.m.FFmpeg, args...)
-	r := &run{cmd: cmd, from: n, made: n - 1, exited: make(chan struct{}), stderr: &tail{max: 4 << 10}}
+	r := &run{cmd: cmd, from: n, made: n - 1, listed: n - 1, exited: make(chan struct{}), stderr: &tail{max: 4 << 10}}
 	cmd.Stderr = r.stderr
 	if err := cmd.Start(); err != nil {
 		return err
@@ -384,8 +401,9 @@ func (s *session) start(n int) error {
 const reorderFrames = 4
 
 // retime is the setts filter that sets src's decode times, "" when ffmpeg
-// can time it itself (or it can't be done).
-func (m *Manager) retime(src Source) string {
+// can time it itself (or it can't be done). ticks is the file's
+// timestamps' ticks a second, which the MP4's must be too.
+func (m *Manager) retime(src Source, ticks int64) string {
 	m.decodersOnce.Do(func() {
 		m.decoders = map[string]bool{}
 		out, _ := exec.Command(m.FFmpeg, "-hide_banner", "-decoders").Output()
@@ -401,7 +419,7 @@ func (m *Manager) retime(src Source) string {
 		return ""
 	}
 	num, den, ok := strings.Cut(src.FPS, "/")
-	if !m.setts || !ok || atoi(num) <= 0 || atoi(den) <= 0 {
+	if !m.setts || !ok || atoi(num) <= 0 || atoi(den) <= 0 || ticks <= 0 || ticks > math.MaxUint32 {
 		log.Printf("mvd: remux of %s: this ffmpeg can't decode %s, so it may get B-frames' timing wrong", filepath.Base(src.Path), src.Codec)
 		return ""
 	}
@@ -448,6 +466,16 @@ func (s *session) watch() {
 				}
 				r.made++
 			}
+			if r.made >= r.from && !s.init {
+				// A segment's done, so the init ffmpeg wrote before it is too.
+				if os.Rename(filepath.Join(s.dir, "ffmpeg-init.mp4"), s.segPath(-1)) == nil {
+					s.init = true
+				}
+			}
+			if r.listed < r.made && !s.checked(r) {
+				s.mu.Unlock()
+				continue
+			}
 			if !r.done() && r.made >= r.from {
 				ahead := s.ix.Keyframes[r.made] - s.ix.Keyframes[s.asked]
 				switch {
@@ -466,6 +494,73 @@ func (s *session) watch() {
 			oldest = keep // a seek back
 		}
 		s.mu.Unlock()
+	}
+}
+
+// checked checks ffmpeg's playlist so far, and stops it if it's not ours.
+// With s.mu held.
+func (s *session) checked(r *run) bool {
+	err := s.check(r)
+	if err == nil {
+		return true
+	}
+	log.Printf("mvd: remux of %s: %v", filepath.Base(s.src.Path), err)
+	s.failed = err
+	r.kill()
+	s.run = nil
+	return false
+}
+
+// check reads what ffmpeg has added to its playlist since last time, and
+// says whether each segment is the one ours has: segment N must be
+// keyframe N, or the player's told one thing and given another. With s.mu
+// held.
+func (s *session) check(r *run) error {
+	f, err := os.Open(filepath.Join(s.dir, "ffmpeg.m3u8"))
+	if err != nil {
+		return nil // not written yet
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.Size() <= r.read {
+		return nil
+	}
+	b := make([]byte, fi.Size()-r.read)
+	if _, err := f.ReadAt(b, r.read); err != nil {
+		return nil
+	}
+	length := -1.0
+	for {
+		i := bytes.IndexByte(b, '\n')
+		if i < 0 {
+			return nil // the rest's not written yet
+		}
+		line := strings.TrimSpace(string(b[:i]))
+		b = b[i+1:]
+		if d, ok := strings.CutPrefix(line, "#EXTINF:"); ok {
+			d, _, _ = strings.Cut(d, ",")
+			length, err = strconv.ParseFloat(d, 64)
+			if err != nil {
+				length = -1
+			}
+			continue
+		}
+		if length >= 0 && line != "" && !strings.HasPrefix(line, "#") {
+			n, ok := segmentNumber(line)
+			switch {
+			case !ok || n >= len(s.ix.Keyframes):
+				return fmt.Errorf("ffmpeg made %s, which isn't in the playlist (%d segments): it didn't cut where the file's index says", line, len(s.ix.Keyframes))
+			// The last one's to wherever the file ends, which ffmpeg
+			// and the file's header may not quite agree on.
+			case n+1 < len(s.ix.Keyframes) && math.Abs(length-s.ix.length(n)) > 0.02:
+				return fmt.Errorf("ffmpeg's segment %d is %.3f s, and the playlist's %.3f s: it didn't cut where the file's index says", n, length, s.ix.length(n))
+			}
+			r.listed = n
+			length = -1
+		}
+		if length < 0 { // not between an #EXTINF and its segment
+			r.read = fi.Size() - int64(len(b))
+		}
 	}
 }
 

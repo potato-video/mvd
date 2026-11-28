@@ -100,7 +100,7 @@ func cues(points ...[2]uint64) []byte {
 func cluster() []byte { return elem(idCluster, uintEl(0xE7, 0), elem(0xA3, make([]byte, 1000))) }
 
 func TestReadIndexMadeByHand(t *testing.T) {
-	want := &Index{Keyframes: []float64{0, 2.5, 4.25}, Duration: 6}
+	want := &Index{Keyframes: []float64{0, 2.5, 4.25}, Duration: 6, Ticks: 1000}
 	c := cues([2]uint64{0, 2}, [2]uint64{0, 1}, [2]uint64{2500, 2}, [2]uint64{3000, 1}, [2]uint64{4250, 2})
 	for name, f := range map[string][]byte{
 		"Cues at the end, found by the SeekHead": mkv(true, info(6000), tracks(), cluster(), cluster(), c),
@@ -333,10 +333,21 @@ func TestRemuxRetimed(t *testing.T) {
 	}
 	through := newManager(t)
 	noDecoder(through)
-	if f := through.retime(src); !strings.HasPrefix(f, "setts=pts=PTS:dts=STARTPTS+floor((N-4)*1001/(24000*TB)") {
+	if f := through.retime(src, 1000); !strings.HasPrefix(f, "setts=pts=PTS:dts=STARTPTS+floor((N-4)*1001/(24000*TB)") {
 		t.Fatalf("filter: %q", f)
 	}
+	if f := through.retime(src, 0); f != "" {
+		t.Errorf("a time base that isn't 1/ticks: %q", f)
+	}
 	a := seg(through, 0, "00012.m4s")
+	// setts's TB is the MKV's time base, and ffmpeg 5.1 (OpenWRT's) hands
+	// it packets in the MP4's, so they must be the same: the MP4 muxer's
+	// own pick for 1/1000 is 1/16000, which made each frame 1/16 as long.
+	out, err := exec.Command("ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "stream=time_base",
+		"-of", "csv=p=0", filepath.Join(through.cur.dir, "init.mp4")).Output()
+	if tb := strings.TrimSpace(string(out)); err != nil || tb != "1/1000" {
+		t.Errorf("the MP4's video time base: %q, not the MKV's 1/1000 (%v)", tb, err)
+	}
 	through.Stop()
 	again := newManager(t)
 	noDecoder(again)
@@ -385,10 +396,10 @@ func TestRemuxRetimed(t *testing.T) {
 	m := newManager(t)
 	m.decodersOnce.Do(func() {})
 	m.decoders = map[string]bool{"h264": true}
-	if f := m.retime(src); f != "" {
+	if f := m.retime(src, 1000); f != "" {
 		t.Errorf("with a decoder: %q", f)
 	}
-	if f := m.retime(Source{Codec: "av1", FPS: "24/1"}); f != "" {
+	if f := m.retime(Source{Codec: "av1", FPS: "24/1"}, 1000); f != "" {
 		t.Errorf("AV1: %q", f)
 	}
 }
@@ -515,5 +526,77 @@ func TestRemuxNoIndex(t *testing.T) {
 	}
 	if m.Running() {
 		t.Error("running")
+	}
+}
+
+// ffmpeg makes init.mp4 when it starts and writes it when the first
+// segment's done, seconds later on the router: until then it's empty, and
+// it's not to be handed out.
+func TestRemuxInitWhole(t *testing.T) {
+	p := clip(t, 20)
+	m := newManager(t)
+	m.inputArgs = []string{"-readrate", "1"} // as fast as playing: a second to the first segment
+	src := Source{Path: p, Audio: 0}
+	if _, err := m.Playlist(src, "me", 0, "/", ""); err != nil {
+		t.Fatal(err)
+	}
+	path, err := m.File(context.Background(), src, "me", "init.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(path)
+	if len(b) == 0 {
+		t.Fatal("init.mp4 handed out empty")
+	}
+	if _, err := m.File(context.Background(), src, "me", "00002.m4s"); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := os.ReadFile(path); !bytes.Equal(b, after) {
+		t.Errorf("init.mp4 handed out at %d bytes, and is %d", len(b), len(after))
+	}
+}
+
+// Where ffmpeg's cuts aren't the playlist's (an index missing keyframes),
+// segment N isn't what the player was told: the remux stops, saying so,
+// rather than play the wrong thing.
+func TestRemuxCutsChecked(t *testing.T) {
+	p := clip(t, 20)
+	m := newManager(t)
+	src := Source{Path: p, Audio: 0}
+	s, err := m.session(src, "me", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	var half []float64 // every other keyframe, as an index might list them
+	for i, k := range s.ix.Keyframes {
+		if i%2 == 0 {
+			half = append(half, k)
+		}
+	}
+	s.ix.Keyframes = half
+	s.mu.Unlock()
+	if _, err := m.Playlist(src, "me", 0, "/", ""); err != nil {
+		t.Fatal(err)
+	}
+	_, err = m.File(context.Background(), src, "me", "00008.m4s")
+	if err == nil || !strings.Contains(err.Error(), "playlist") {
+		t.Errorf("ffmpeg's cuts not the playlist's: %v", err)
+	}
+
+	// Where they are, it's left be: the whole file through.
+	ok := newManager(t)
+	if _, err := ok.Playlist(src, "me", 0, "/", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ok.File(context.Background(), src, "me", "00019.m4s"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(600 * time.Millisecond) // a couple of checks after the last
+	ok.cur.mu.Lock()
+	failed := ok.cur.failed
+	ok.cur.mu.Unlock()
+	if failed != nil {
+		t.Errorf("matching cuts: %v", failed)
 	}
 }
