@@ -94,10 +94,14 @@ Details in docs/SERVER_DEVELOPMENT.md.
   demo library's maker, is in a repo of its own
   ([mvd-demogen](https://github.com/potato-video/mvd-demogen)).
 - Features are build tags: `webui`, `files` (uploads, the Incoming page,
-  Needs you), `downloads`, `unpack` (all on by default in the Makefile;
-  `go build` with no tags gives the minimal build, enough for a library
-  filed with `mvd import`). A `!tag` file
+  Needs you), `downloads`, `unpack`, `remux` (all but `remux` on by default
+  in the Makefile; `go build` with no tags gives the minimal build, enough
+  for a library filed with `mvd import`). A `!tag` file
   holds the stubs. Keep the router binary small: `make sizes`.
+- A new feature tag goes in the Makefile's `ALL` (so `make test` and
+  `make sizes` cover it), with a `cmd/mvd/features_<tag>.go`, a row in
+  SERVER_DEVELOPMENT.md's tag and size tables, and the Makefile's comment.
+  A test fails if a tag in the code isn't in `ALL`.
 - `make test` vets and tests every tag combination: run it before
   committing. `go test -race` for anything concurrent. `make router` for the
   MIPS build.
