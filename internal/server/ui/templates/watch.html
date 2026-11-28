@@ -32,8 +32,9 @@
   // says so rather than failing. Where the server can remux a part (an
   // MKV, which Safari won't open), its playlist; "" where it can't.
   const media = JSON.parse(v.dataset.media || "[]"), remuxes = JSON.parse(v.dataset.remux || "[]");
-  let hls = null, remuxing = false, seekTo = part === 0 ? start : 0;
+  let hls = null, remuxing = false, seekTo = part === 0 ? start : 0, dog;
   const notice = (text) => {
+    clearTimeout(dog);
     if (hls) { hls.destroy(); hls = null; }
     remuxing = false;
     v.removeAttribute("src"); v.load();
@@ -50,7 +51,11 @@
     if (!m.video || !plays(type, m.video)) return "this file's video";
     if (m.audio.length && (!m.audio[m.default] || !plays(type, m.audio[m.default]))) return "this file's sound";
     if (!m.type) return "this kind of file";
-    return m.type === "video/x-matroska" ? "try" : "direct";
+    if (m.type !== "video/x-matroska") return "direct";
+    // Chrome vouches for an MKV now; Safari says no, so it's remuxed
+    // rather than tried. Some browsers that say no play it anyway.
+    const codecs = m.video + (m.audio.length ? "," + m.audio[m.default] : "");
+    return plays(m.type, codecs) ? "direct" : "try";
   };
   // The audio track a remux takes: the default if this browser plays it,
   // else the first it does; -1 with none at all, null if it plays none.
@@ -75,6 +80,7 @@
   // Safari natively, elsewhere through hls.js.
   const remux = (at) => {
     remuxing = true;
+    watch(true);
     const url = remuxes[part] + "&audio=" + remuxAudio(media[part]) + "&start=" + Math.floor(at);
     v.removeAttribute("src"); v.load();
     fetch(url).then(async (r) => {
@@ -105,10 +111,23 @@
   // remuxes it or says it can't play.
   const begin = () => {
     const why = verdict(media[part]);
-    if (why === "direct" || why === "try") return true;
-    canRemux() ? remux(seekTo) : cant(why);
+    if (why === "direct" || (why === "try" && !canRemux())) { watch(false); return true; }
+    if (why === "try" || canRemux()) remux(seekTo); else cant(why);
     return false;
   };
+  // A browser can sit loading something it won't play rather than say so
+  // (Safari, given an MKV), so nothing is left spinning: a file that hasn't
+  // started in 10 seconds is remuxed if it can be, and a remux that hasn't
+  // in 45 says so.
+  const watch = (remuxed) => {
+    clearTimeout(dog);
+    dog = setTimeout(() => {
+      if (v.readyState >= 2) return;
+      if (!remuxed && canRemux()) remux(v.currentTime || seekTo);
+      else if (remuxed) notice("The server is taking too long to repackage this file for this browser; its log may say why.");
+    }, remuxed ? 45000 : 10000);
+  };
+  v.addEventListener("loadeddata", () => clearTimeout(dog));
   const post = (body) => fetch("/api/progress/" + id, {
     method: "POST", keepalive: true, headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
   }).catch(() => {});

@@ -341,6 +341,7 @@ func (s *session) start(n int) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	log.Printf("mvd: remuxing %s from segment %d of %d", filepath.Base(s.src.Path), n, len(s.ix.Keyframes))
 	// If memory runs out, the kernel should kill this, cheap to start
 	// again, before mvd or Transmission.
 	os.WriteFile(fmt.Sprintf("/proc/%d/oom_score_adj", cmd.Process.Pid), []byte("1000"), 0)

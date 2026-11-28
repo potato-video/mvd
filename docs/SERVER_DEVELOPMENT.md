@@ -917,8 +917,11 @@ offered.
   an MKV (or WebM) with H.264, HEVC or AV1 (`remuxable`), and the server has
   ffmpeg and a cache folder. It remuxes when the browser plays the video
   but not the default audio track, and another track it does play
-  (TrueHD with an AC-3 track beside it), or when it tries the MKV and fails
-  (Safari). The audio track is the default one if the browser plays it,
+  (TrueHD with an AC-3 track beside it), or when `canPlayType` won't
+  vouch for the MKV (Safari says no; Chrome now says yes). A file that
+  hasn't started in 10 seconds is remuxed too, and a remux that hasn't in
+  45 says so, since a browser can sit loading something it won't play.
+  Each remux start is logged, with the segment it starts at. The audio track is the default one if the browser plays it,
   else the first it does. Subtitles stay the sidecars, as `<track>`s.
 - **The playlist is mvd's,** not ffmpeg's, so it's whole from the start and
   the player knows the length and can seek anywhere. `mkv.go` reads the

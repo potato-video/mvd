@@ -174,6 +174,7 @@ func remuxError(w http.ResponseWriter, err error, path string) {
 	case errors.Is(err, remux.ErrBusy):
 		http.Error(w, "Someone else is watching something this server has to repackage, and it does one at a time.", http.StatusConflict)
 	case errors.Is(err, remux.ErrNoIndex):
+		log.Printf("mvd: remux of %s: %v", filepath.Base(path), err)
 		http.Error(w, "This file has no index of its keyframes, so it can't be repackaged for this browser.", http.StatusUnprocessableEntity)
 	case errors.Is(err, context.Canceled):
 		// The player gave up on it.
