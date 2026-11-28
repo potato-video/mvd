@@ -944,7 +944,9 @@ offered.
   past the segment last asked for, and carried on at one minute, and
   segments more than two minutes behind are deleted. So it writes a few
   hundred MB to the drive at most, never to `/tmp`: `cache/remux/now/`,
-  emptied when the remux stops and at startup.
+  emptied when the remux stops and at startup. With under 1 GB free there
+  (`cache_dir` on the router's flash, or in RAM) a remux is refused, and
+  the log says why.
 - **One at a time.** A remux is someone's (the token's name and the
   address), and someone else asking for one while it's in use is a 409.
   The same viewer asking for something else stops theirs first. Two minutes

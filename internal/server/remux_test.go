@@ -59,6 +59,14 @@ func TestRemuxRoutes(t *testing.T) {
 	if code, b, _ := get("/remux/"+ep+"/index.m3u8?part=1&audio=0", denTok); code != 409 || !strings.Contains(b, "one at a time") {
 		t.Errorf("someone else: %d %s", code, b)
 	}
+	// A cache_dir without room (the router's flash): refused, not stuck.
+	ts.sv.stopRemux()
+	minRemuxRoom = 1 << 62
+	code, b, _ := get("/remux/"+ep+"/index.m3u8?part=1&audio=1", adminTok)
+	minRemuxRoom = 1 << 30
+	if code != http.StatusInsufficientStorage || !strings.Contains(b, "no room") {
+		t.Errorf("no room: %d %s", code, b)
+	}
 	if code, _, _ := get("/remux/m238/index.m3u8?part=1&audio=0", adminTok); code != 404 {
 		t.Errorf("not a video: %d", code)
 	}

@@ -74,6 +74,10 @@ func gunzipTo(w io.Writer, b []byte) {
 	}
 }
 
+// minRemuxRoom is the free space a remux's folder needs: a few minutes of
+// a film's segments, with room to spare.
+var minRemuxRoom int64 = 1 << 30 // a var for tests
+
 // remuxable says whether ffmpeg can make HLS of a file that a browser
 // could then play: an MKV (or WebM) with H.264, HEVC or AV1, whose audio,
 // if any, fMP4 can carry. Which audio track, and whether the browser
@@ -149,6 +153,15 @@ func (sv *Server) remuxFile(w http.ResponseWriter, r *http.Request) {
 	owner := sv.who(r).name + " " + sv.clientAddr(r).String()
 
 	if name == "index.m3u8" {
+		// Segments go in cache_dir, which must be on the drive: on the
+		// router's flash, or in RAM, there's no room for them.
+		os.MkdirAll(m.Dir, 0o755)
+		if free, ok := library.FreeSpace(m.Dir); ok && free < minRemuxRoom {
+			log.Printf("mvd: no remux: cache_dir (%s) has %d MB free, and a remux needs %d MB; set data_dir to a folder on the drive",
+				sv.cfg.CacheDir, free>>20, minRemuxRoom>>20)
+			http.Error(w, "The server has no room to repackage this file for this browser: its cache_dir isn't on a drive with room.", http.StatusInsufficientStorage)
+			return
+		}
 		start, _ := strconv.ParseFloat(q.Get("start"), 64)
 		query := fmt.Sprintf("?part=%d&audio=%d", part, src.Audio)
 		pl, err := m.Playlist(src, owner, max(start, 0), "/remux/"+id+"/", query)
