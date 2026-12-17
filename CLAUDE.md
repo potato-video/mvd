@@ -114,6 +114,10 @@ Details in docs/SERVER_DEVELOPMENT.md.
 - `testutil` must stay standard library only (every package's tests use it).
 - `api/openapi.yaml` documents the HTTP API; a test checks it lists exactly
   the routes the server registers. Update it with any API change.
+- The API only grows: never remove, rename or change the meaning or type
+  of a route, field or value; anything new is optional to read, and a new
+  request field defaults to the old behavior. Each addition a client may
+  rely on raises `server.APILevel` by one, in the same commit.
 - After an API change, mvd-apple's `scripts/fixtures.sh` regenerates the
   Apple apps' test fixtures (real responses from `TestWriteAppleFixtures`);
   commit them there. mvd-apple copies the privacy policy, the web UI's
