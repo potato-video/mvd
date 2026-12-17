@@ -32,6 +32,8 @@ func WriteClip(t *testing.T, path string) bool {
 		"-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono",
 		"-i", srt, "-i", srt, "-i", srt, "-t", "1",
 		"-map", "0", "-map", "1", "-map", "2", "-map", "3", "-map", "4", "-map", "5",
+		// ffmpeg 9 takes the field order from the frames, older ones from -field_order.
+		"-vf", "setfield=tff",
 		"-c:v", "libx264", "-preset", "ultrafast", "-aspect", "16:9", "-field_order", "tt", "-c:a", "aac", "-c:s", "srt",
 		"-map_metadata", "-1", "-fflags", "+bitexact",
 		"-metadata:s:a:0", "language=eng", "-disposition:a:0", "default",
