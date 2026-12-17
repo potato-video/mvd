@@ -65,15 +65,22 @@ func TestStatusReportNoRSS(t *testing.T) {
 	}
 }
 
-// What a server can do beyond the library; an older server doesn't say.
+// What a server can do beyond the library, which it tells only the admin's
+// token, and leaves out when there's nothing; an older server doesn't say.
 func TestStatusFeaturesLine(t *testing.T) {
 	var st serverStatus
+	st.API = 1
+	st.Access.Admin = true
 	if got := statusReport(st); strings.Contains(got, "offers") {
 		t.Errorf("an older server: %s", got)
 	}
-	st.Features = []string{}
+	st.API = 2
 	if got := statusReport(st); !strings.Contains(got, "offers   the library only\n") {
 		t.Errorf("nothing more: %s", got)
+	}
+	st.Access.Admin = false
+	if got := statusReport(st); strings.Contains(got, "offers") {
+		t.Errorf("a viewer's token: %s", got)
 	}
 }
 

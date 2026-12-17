@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -111,7 +112,7 @@ func TestStatusFeatures(t *testing.T) {
 		set  func(*config.Config)
 		want []string
 	}{
-		{"nothing set up", func(c *config.Config) {}, []string{}},
+		{"nothing set up", func(c *config.Config) {}, nil},
 		{"everything", func(c *config.Config) {}, on},
 		{"uploads off", func(c *config.Config) { c.Uploads = false }, without(on, "uploads")},
 		{"trash off", func(c *config.Config) { c.TrashMaxAge = 0 }, without(on, "trash")},
@@ -125,11 +126,46 @@ func TestStatusFeatures(t *testing.T) {
 			ts.sv.cfg.TrashDir, ts.sv.cfg.TrashMaxAge, ts.sv.cfg.TrashMaxSize = t.TempDir(), time.Hour, 1<<30
 		}
 		c.set(&ts.sv.cfg)
-		var st statusView
-		ts.json("GET", "/api/status", "", &st)
+		raw := map[string]json.RawMessage{}
+		ts.json("GET", "/api/status", "", &raw)
 		ts.hs.Close()
-		if st.Features == nil || !slices.Equal(st.Features, c.want) {
-			t.Errorf("%s: features %q, want %q", c.name, st.Features, c.want)
+		var got []string
+		json.Unmarshal(raw["features"], &got)
+		if _, there := raw["features"]; there != (len(c.want) > 0) || !slices.Equal(got, c.want) {
+			t.Errorf("%s: features %s, want %q", c.name, raw["features"], c.want)
+		}
+	}
+}
+
+// Only the admin's token hears what the server offers beyond the library:
+// a viewer's (as App Review's is) gets no features at all, not an empty
+// list, and no uploads count while none are under way.
+func TestStatusFeaturesAdminOnly(t *testing.T) {
+	ts := newTokenServer(t)
+	defer ts.hs.Close()
+	ts.sv.cfg.ImportDir, ts.sv.cfg.Uploads = t.TempDir(), true
+	ts.sv.cfg.TrashDir, ts.sv.cfg.TrashMaxAge, ts.sv.cfg.TrashMaxSize = t.TempDir(), time.Hour, 1<<30
+	get := func(tok string) map[string]json.RawMessage {
+		r := ts.do("GET", "/api/status", "", map[string]string{"Authorization": "Bearer " + tok})
+		defer r.Body.Close()
+		raw := map[string]json.RawMessage{}
+		if err := json.NewDecoder(r.Body).Decode(&raw); err != nil || r.StatusCode != 200 {
+			t.Fatalf("%d %v", r.StatusCode, err)
+		}
+		return raw
+	}
+	for _, tok := range []string{denTok, kidsTok} {
+		raw := get(tok)
+		if _, there := raw["features"]; there {
+			t.Errorf("a viewer's token sees features: %s", raw["features"])
+		}
+		if _, there := raw["uploads"]; there {
+			t.Errorf("uploads with none under way: %s", raw["uploads"])
+		}
+	}
+	if uploadsBuilt {
+		if _, there := get(adminTok)["features"]; !there {
+			t.Error("the admin's token doesn't see features")
 		}
 	}
 }

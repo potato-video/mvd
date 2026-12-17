@@ -28,17 +28,20 @@ type statusView struct {
 	Memory     memoryView    `json:"memory"`
 	Goroutines int           `json:"goroutines"`
 	Library    libraryCounts `json:"library"`
-	Free       *int64        `json:"free,omitempty"` // bytes free on the library's drive, where that's known
-	Uploads    int           `json:"uploads"`        // under way: started and not yet finished
-	CPU        *cpuView      `json:"cpu,omitempty"`  // Linux only
-	Access     accessView    `json:"access"`         // the token the request came with
-	Features   []string      `json:"features"`       // what it can do now (features)
+	Free       *int64        `json:"free,omitempty"`     // bytes free on the library's drive, where that's known
+	Uploads    int           `json:"uploads,omitempty"`  // under way: started and not yet finished
+	CPU        *cpuView      `json:"cpu,omitempty"`      // Linux only
+	Access     accessView    `json:"access"`             // the token the request came with
+	Features   []string      `json:"features,omitempty"` // what it can do now (features), for the admin's token
 }
 
 // features is what the server can do now, beyond the library: each only
 // when it's built in and set up, so a client offers what will work. A
 // list rather than an object, so a part can be added, or split, without
-// tying the API to today's shape. The routes are still the admin's.
+// tying the API to today's shape. Only the admin's token is told, since
+// the routes are the admin's, and it's left out when there's nothing, so
+// the store apps' requests, with a viewer's token or to a minimal build,
+// never mention downloads or uploads.
 //
 //	downloads  /api/downloads: the downloads feature, and Transmission's address
 //	needs-you  Needs you (/api/import): the files feature, and an import folder
@@ -103,7 +106,7 @@ func (sv *Server) status() statusView {
 	st := statusView{Version: Version, API: APILevel, Go: runtime.Version(), Platform: runtime.GOOS + "/" + runtime.GOARCH,
 		Started: sv.started, Uptime: int64(sv.clock().Sub(sv.started) / time.Second),
 		Memory:     memoryView{Go: ms.Sys, Heap: ms.HeapAlloc, GCs: ms.NumGC},
-		Goroutines: runtime.NumGoroutine(), Features: sv.features()}
+		Goroutines: runtime.NumGoroutine()}
 	if b, err := os.ReadFile("/proc/self/status"); err == nil {
 		st.Memory.RSS, st.Memory.PeakRSS = readProcStatus(b)
 	}
@@ -278,6 +281,9 @@ func (sv *Server) apiStatus(w http.ResponseWriter, r *http.Request) {
 	st := sv.status()
 	s := sv.shelf(r)
 	st.Access = accessView{Name: s.acc.name, Admin: s.acc.admin}
+	if s.acc.admin {
+		st.Features = sv.features()
+	}
 	if s.ix != nil {
 		st.Library = s.counts() // only what this token can see
 	}

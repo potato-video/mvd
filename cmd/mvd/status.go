@@ -15,6 +15,7 @@ import (
 // mvd status: how the server is doing, from GET /api/status.
 type serverStatus struct {
 	Version  string `json:"version"`
+	API      int    `json:"api"` // 0 from servers before API levels
 	Go       string `json:"go"`
 	Platform string `json:"platform"`
 	Uptime   int64  `json:"uptime"`
@@ -35,7 +36,10 @@ type serverStatus struct {
 	Free     *int64     `json:"free"` // nil where the server can't tell
 	Uploads  int        `json:"uploads"`
 	CPU      *cpuStatus `json:"cpu"`      // nil without /proc (a Mac)
-	Features []string   `json:"features"` // nil from servers before API level 2
+	Features []string   `json:"features"` // only for the admin's token, and only when there are some (API level 2)
+	Access   struct {
+		Admin bool `json:"admin"`
+	} `json:"access"`
 }
 
 type cpuStatus struct {
@@ -126,12 +130,11 @@ func statusReport(st serverStatus) string {
 		}
 		b.WriteString("\n")
 	}
-	if st.Features != nil {
-		b.WriteString("offers   ")
-		if len(st.Features) == 0 {
-			b.WriteString("the library only")
-		}
-		b.WriteString(strings.Join(st.Features, ", ") + "\n")
+	switch {
+	case len(st.Features) > 0:
+		b.WriteString("offers   " + strings.Join(st.Features, ", ") + "\n")
+	case st.API >= 2 && st.Access.Admin: // told, and there's nothing
+		b.WriteString("offers   the library only\n")
 	}
 	return b.String()
 }

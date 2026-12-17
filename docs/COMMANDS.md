@@ -175,8 +175,9 @@ offers   downloads, needs-you, trash, uploads
 `offers` is what the server can do beyond the library, each only when
 it's built in and set up: `downloads` (Transmission), `needs-you`
 (Needs you: an import folder), `trash` (leftovers kept a while rather than
-deleted) and `uploads`. A server older than this command leaves the line
-out.
+deleted) and `uploads`. The server tells only the admin's token, so with a
+viewer's the line is left out, as it is for a server older than this
+command.
 
 "In use" is what `top` and `free` count, and "at most" is the peak since it
 started. The library's size is its videos', and "free" what's left on its

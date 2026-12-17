@@ -129,8 +129,9 @@ paths:
       description: |
         Its build, how long it's been up, its memory, the library's size (as
         the request's token sees it), the free space on its drive, the
-        uploads under way, which token the request has, and what it can do
-        beyond the library (`features`). Cheap enough to poll every few seconds.
+        uploads under way (when there are any), which token the request has,
+        and, for the admin's token, what it can do beyond the library
+        (`features`). Cheap enough to poll every few seconds.
         `mvd status` prints it.
       operationId: status
       responses:
@@ -1732,7 +1733,7 @@ components:
 
     Status:
       type: object
-      required: [version, api, go, platform, started, uptime, memory, goroutines, library, uploads, access]
+      required: [version, api, go, platform, started, uptime, memory, goroutines, library, access]
       properties:
         version: { type: string, description: "The server's build (git describe), as in X-Mvd-Version" }
         api: { type: integer, description: "The API's level, as in X-Mvd-Api" }
@@ -1761,7 +1762,7 @@ components:
             episodes: { type: integer }
             bytes: { type: integer, format: int64, description: "The videos' size" }
         free: { type: integer, format: int64, description: "Bytes free on the library's drive (omitted where that isn't known)" }
-        uploads: { type: integer, description: "Uploads started and not yet finished (0 with uploads turned off)" }
+        uploads: { type: integer, description: "Uploads started and not yet finished; omitted when there are none (take it as 0)" }
         cpu:
           type: object
           description: Linux only
@@ -1787,8 +1788,10 @@ components:
           description: |
             API level 2. What the server can do now, beyond the library: each
             only when it's built in and set up, so a client offers what will
-            work. The routes are still the admin's (`access.admin`). A client
-            skips names it doesn't know; more may come.
+            work. Only for the admin's token (`access.admin`), whose routes
+            they are, and omitted when there's nothing: a viewer's token, and
+            a build without them, never hear of them. A client skips names it
+            doesn't know; more may come.
             - `downloads`: `/api/downloads` (the `downloads` build, with
               Transmission's address in config.toml)
             - `needs-you`: Needs you, `/api/import` (an import folder)

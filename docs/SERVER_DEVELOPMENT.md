@@ -1377,7 +1377,7 @@ them there.
 | `GET /api/movies/{id}`, `/api/shows/{id}` | the same, for a movie or a show; a show carries `next_episode_id` |
 | `POST /api/progress/{id}` | `{"position": s, "duration": s}` from a player (`{"position": 0}` clears it), or `{"watched": bool}`; a show id marks every episode |
 | `POST /api/rescan` | read the library again |
-| `GET /api/status` | build, uptime, memory, CPU, the library's counts and size (as the token sees it, the size from the index's stat of each video), the free space on its drive, uploads under way, which token (`access`), and `features`: what it can do now beyond the library (`downloads`, `needs-you`, `trash`, `uploads`), each only when built in and set up |
+| `GET /api/status` | build, uptime, memory, CPU, the library's counts and size (as the token sees it, the size from the index's stat of each video), the free space on its drive, uploads under way (left out when none), which token (`access`), and for the admin's token `features`: what it can do now beyond the library (`downloads`, `needs-you`, `trash`, `uploads`), each only when built in and set up, left out when there's none, so the store apps' requests never mention them |
 | `POST /api/import` | import what's ready, no questions asked; returns counts and the report |
 | `GET /api/import` | what the last import left for a person (Needs you), with each question's candidates |
 | `GET /api/import/search`, `/details` | TMDB by words or a reference; a title's details and what importing an item would file |
