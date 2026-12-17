@@ -260,17 +260,18 @@ func readProcStatus(b []byte) (rss, peak uint64) {
 	return rss, peak
 }
 
-// freeSpace is how much can still be written to the library's drive: the
-// movies folder's, or the TV folder's without one.
+// freeSpace is how much can still be written to the library's drive: from
+// the movies folder, else the TV folder, else the import folder, whichever
+// is there first (a new library has no movies folder until a movie's
+// filed). Not their parents: with the drive unplugged, its mount point is
+// the router's own flash.
 func (sv *Server) freeSpace() (int64, bool) {
-	dir := sv.cfg.MoviesDir
-	if dir == "" {
-		dir = sv.cfg.TVDir
+	for _, dir := range []string{sv.cfg.MoviesDir, sv.cfg.TVDir, sv.cfg.ImportDir} {
+		if dir != "" && library.Exists(dir) {
+			return library.FreeSpace(dir)
+		}
 	}
-	if dir == "" {
-		return 0, false
-	}
-	return library.FreeSpace(dir)
+	return 0, false
 }
 
 func (sv *Server) apiStatus(w http.ResponseWriter, r *http.Request) {

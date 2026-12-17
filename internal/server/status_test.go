@@ -2,6 +2,7 @@ package server
 
 import (
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -49,6 +50,21 @@ func TestStatus(t *testing.T) {
 	// What the system sees, where there's /proc to ask (the router, Linux).
 	if _, err := os.Stat("/proc/self/status"); err == nil && (st.Memory.RSS == 0 || st.Memory.PeakRSS < st.Memory.RSS) {
 		t.Errorf("rss: %+v", st.Memory)
+	}
+}
+
+// A library without a movies folder yet (nothing filed there) still says
+// how much room its drive has, from the folders it does have.
+func TestStatusFreeWithoutMovies(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no free space on Windows")
+	}
+	ts, _ := uploadServer(t)
+	ts.sv.cfg.MoviesDir = filepath.Join(t.TempDir(), "movies") // not made yet
+	var st statusView
+	ts.json("GET", "/api/status", "", &st)
+	if st.Free == nil || *st.Free <= 0 {
+		t.Errorf("free space: %v", st.Free)
 	}
 }
 
