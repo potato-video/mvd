@@ -249,5 +249,6 @@ func (sv *Server) cancelGroup(g string) bool {
 	}
 	os.RemoveAll(sv.groupDir(g))
 	os.Remove(sv.groupFile(g))
+	sv.forgetFinished(g)
 	return true
 }

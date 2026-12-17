@@ -827,6 +827,10 @@ paths:
     get:
       tags: [uploads]
       summary: An unfinished upload, with how much has arrived
+      description: |
+        One that finished lately (for a week) answers as it finished, with
+        `done` and `offset` at its size, so a client whose answer to the
+        last piece was lost hears that it's all there.
       operationId: getUpload
       responses:
         "200":
@@ -844,6 +848,8 @@ paths:
         At most 64 MB a piece, and no more than is left. Whatever of a piece
         arrives is kept, even if the connection drops part way. The last byte
         finishes the upload: it moves to the import folder and `done` is set.
+        A piece for an upload that finished lately answers as it finished,
+        as `GET` does.
       operationId: uploadPiece
       parameters:
         - name: Upload-Offset

@@ -575,6 +575,9 @@ and `internal/upload` (the client side, used by `mvd upload`).
   second drop skips it. The page and `mvd upload` compute the same group id.
 - **Finished uploads are remembered for a week** (`.uploads/done`, by
   fingerprint or group), so sending again is a no-op, not a duplicate.
+  And by ID (`i<id>`), so when the answer to the last piece is lost, asking
+  where the upload got to (`GET`, or the piece again) says it's done, not
+  that there's no such upload (`TestUploadClientLostDone`).
 - **Clearing up** is `sweepUploads`, at startup and hourly: uploads and
   folders untouched for a week, finished ones remembered longer, a
   `.part` whose record was never written, and a `<group>.d` with no

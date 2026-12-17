@@ -241,6 +241,10 @@ func (c *Client) Send(it Item, kind string) error {
 		wait = min(wait*2, 30*time.Second)
 		var q upload
 		if code, err := c.do("GET", "/api/uploads/"+u.ID, nil, nil, 0, &q); err == nil && code == 200 {
+			if q.Done { // all there: only the answer to the last piece was lost
+				tell(Progress{Sent: it.Size, Done: true, FolderDone: it.Group != "" && q.Path != ""})
+				return nil
+			}
 			offset = q.Offset
 		} else if err == nil && code == 404 {
 			return fmt.Errorf("%s: the server no longer has this upload (cancelled?)", it.Name)

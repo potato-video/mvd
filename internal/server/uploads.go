@@ -314,6 +314,14 @@ func (sv *Server) apiUploads(w http.ResponseWriter, r *http.Request) {
 func (sv *Server) apiUpload(w http.ResponseWriter, r *http.Request) {
 	v, err := sv.readUpload(r.PathValue("id"))
 	if err != nil {
+		id := r.PathValue("id")
+		if validUploadID(id) {
+			sv.ups.lock(id)() // a piece may be finishing it this moment: let it
+		}
+		if f, ok := sv.finished(id); ok {
+			writeJSON(w, f)
+			return
+		}
 		uploadError(w, http.StatusNotFound, "no such upload (finished, cancelled or too old)")
 		return
 	}
@@ -426,6 +434,10 @@ func (sv *Server) apiUploadPiece(w http.ResponseWriter, r *http.Request) {
 	defer sv.ups.lock(id)()
 	v, rec, err := sv.readRecord(id)
 	if err != nil {
+		if f, ok := sv.finished(id); ok { // the answer to its last piece went astray
+			writeJSON(w, f)
+			return
+		}
 		uploadError(w, http.StatusNotFound, "no such upload (finished, cancelled or too old)")
 		return
 	}
@@ -491,6 +503,7 @@ func (sv *Server) apiUploadPiece(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		v.Done, v.Path = true, path
+		sv.markFinished(v)
 	}
 	writeJSON(w, v)
 }
@@ -562,6 +575,49 @@ func (sv *Server) wasDone(m uploadMeta) (doneRecord, bool) {
 		return d, false
 	}
 	return d, true
+}
+
+// markFinished remembers a finished upload by its ID too (in .uploads/done,
+// "i" and the ID), so a client whose answer to the last piece was lost,
+// asking where it got to, hears it's done rather than that there's no such
+// upload.
+func (sv *Server) markFinished(v uploadView) {
+	os.MkdirAll(filepath.Join(sv.uploadDir(), "done"), 0o777)
+	b, _ := json.Marshal(v)
+	os.WriteFile(filepath.Join(sv.uploadDir(), "done", "i"+v.ID), b, 0o666)
+}
+
+// finished is upload id as it finished, if it did lately.
+func (sv *Server) finished(id string) (uploadView, bool) {
+	var v uploadView
+	if !validUploadID(id) || sv.cfg.ImportDir == "" {
+		return v, false
+	}
+	p := filepath.Join(sv.uploadDir(), "done", "i"+id)
+	info, err := os.Stat(p)
+	if err != nil || time.Since(info.ModTime()) > uploadMaxAge {
+		return v, false
+	}
+	b, err := os.ReadFile(p)
+	if err != nil || json.Unmarshal(b, &v) != nil || !v.Done {
+		return v, false
+	}
+	return v, true
+}
+
+// forgetFinished forgets the files of folder g that were put by, now it's
+// cancelled: they weren't filed after all.
+func (sv *Server) forgetFinished(g string) {
+	dir := filepath.Join(sv.uploadDir(), "done")
+	ents, _ := os.ReadDir(dir)
+	for _, e := range ents {
+		if id, ok := strings.CutPrefix(e.Name(), "i"); ok {
+			if v, ok := sv.finished(id); ok && v.Group == g {
+				os.Remove(filepath.Join(dir, e.Name()))
+			}
+		}
+	}
+	os.Remove(dir) // only if that leaves it empty
 }
 
 // sweepDone forgets finished uploads older than uploadMaxAge.

@@ -3,7 +3,9 @@
 package server
 
 import (
+	"bytes"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -60,6 +62,62 @@ func (e *errAfter) Read(p []byte) (int, error) {
 	return n, nil
 }
 func (e *errAfter) Close() error { return nil }
+
+// lostDone lets every piece through, but loses the server's answer to the
+// one that finishes a file, as a connection dropping just then would.
+type lostDone struct{ lost int }
+
+func (l *lostDone) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := http.DefaultTransport.RoundTrip(r)
+	if err != nil || r.Method != "PATCH" {
+		return resp, err
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if strings.Contains(string(b), `"done":true`) {
+		l.lost++
+		return nil, errors.New("connection reset")
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(b))
+	return resp, nil
+}
+
+// When the answer to a file's last piece is lost, the server has it all and
+// has filed it; asking where it got to says so, and the client counts it as
+// sent rather than giving up on a file that's there.
+func TestUploadClientLostDone(t *testing.T) {
+	ts, dir := uploadServer(t)
+	src := t.TempDir()
+	for p, n := range map[string]int{"Dune (2021).mkv": 20000, "Show S01/Show.S01E01.mkv": 9000, "Show S01/Show.S01E01.en.srt": 200} {
+		os.MkdirAll(filepath.Dir(filepath.Join(src, p)), 0o777)
+		os.WriteFile(filepath.Join(src, p), bytes.Repeat([]byte("x"), n), 0o644)
+	}
+	items, err := upload.Plan([]string{filepath.Join(src, "Dune (2021).mkv"), filepath.Join(src, "Show S01")})
+	if err != nil || len(items) != 3 {
+		t.Fatalf("plan: %+v %v", items, err)
+	}
+	tr := &lostDone{}
+	c := &upload.Client{Base: ts.hs.URL, HTTP: &http.Client{Transport: tr}, Piece: 7000, Wait: time.Millisecond}
+	done := 0
+	c.Progress = func(p upload.Progress) {
+		if p.Done {
+			done++
+		}
+	}
+	for _, it := range items {
+		if err := c.Send(it, "tv"); err != nil {
+			t.Fatalf("send %s: %v", it.Name, err)
+		}
+	}
+	if tr.lost != 3 || done != 3 {
+		t.Errorf("%d answers lost, %d files done; want 3 and 3", tr.lost, done)
+	}
+	for _, p := range []string{"Dune (2021).mkv", "Show S01/Show.S01E01.mkv", "Show S01/Show.S01E01.en.srt"} {
+		if _, err := os.Stat(filepath.Join(dir, "tv", p)); err != nil {
+			t.Errorf("%s: %v", p, err)
+		}
+	}
+}
 
 // The upload client (mvd upload) sends a file and a folder over a
 // connection that keeps dropping, and they arrive whole; sent again, it
