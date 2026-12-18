@@ -5,6 +5,8 @@ Every `mvd` command, and how it behaves. For installing mvd, see the
 `mvd torrent`, [DOWNLOADS.md](DOWNLOADS.md).
 
 ```
+mvd init [-library DIR] [-tmdb-key KEY]
+                                   set mvd up: write the config
 mvd import [-n] [-y] [PATH]        bring new things into the library
 mvd import -copy PATH              the same, copying from elsewhere
 mvd refresh [movies|tv] [flags]    tidy what's already there
@@ -20,6 +22,22 @@ mvd version
 ```
 
 `mvd <command> -h` lists a command's flags.
+
+## `mvd init`
+
+Sets mvd up to run as you. It asks where your videos are (`~/Movies/mvd`
+on a Mac and `~/video` elsewhere, unless you say otherwise) and for a TMDB
+key, writes `~/.config/mvd/config.toml` with them and the rest at their
+defaults, and makes the library folder and its `import/`. Then it says how
+to start mvd: `mvd server`, a service from `mvd setup service`, or, for
+Homebrew's mvd, `brew services start mvd`.
+
+- `-library DIR` and `-tmdb-key KEY` answer ahead. With both, nothing is
+  asked; `-tmdb-key ''` leaves the key to add later.
+- It never replaces a config: with one there already, it stops. Edit it,
+  or move it away and run `mvd init` again.
+- The installer does the same, and the service too, so there's no need to
+  run it after the installer.
 
 ## `mvd import`
 

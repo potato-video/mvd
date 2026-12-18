@@ -22,6 +22,9 @@ import (
 const usage = `usage: mvd <command> [args]
 
 commands:
+  init [-library DIR] [-tmdb-key KEY]
+                               set mvd up: asks where your videos are and for a TMDB
+                               key, and writes the config
   import [flags] [PATH]        bring new movies and episodes into the library: anything
                                in import_dir (or PATH) is identified, matched on TMDB,
                                renamed and moved into movies/ or tv/, and what's left
@@ -74,6 +77,8 @@ func main() {
 		fmt.Fprintln(os.Stderr, w)
 	}
 	switch {
+	case args[0] == "init":
+		os.Exit(cmdInit(args[1:]))
 	case args[0] == "import":
 		os.Exit(cmdImport(args[1:]))
 	case args[0] == "refresh":

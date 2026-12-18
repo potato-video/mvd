@@ -156,8 +156,10 @@ waiting for a restart.
 ## Configure
 
 The config is `~/.config/mvd/config.toml` for the user mvd runs as (on
-OpenWRT, `/root/.config/mvd/config.toml`). `mvd setup config` prints a commented one
-with every setting and its default, to start from. A minimal config for the
+OpenWRT, `/root/.config/mvd/config.toml`). The installer writes it, and so
+does `mvd init`, which asks where your videos are and for a TMDB key.
+`mvd setup config` prints a commented one with every setting and its
+default, to start from. A minimal config for the
 router:
 
 ```toml
@@ -213,6 +215,7 @@ the library as it is.
 ## Commands
 
 ```
+mvd init                           set mvd up: the config, from two questions
 mvd import [-n] [-y] [PATH]        bring new things into the library
 mvd import -copy PATH              the same, copying from elsewhere
 mvd refresh [movies|tv] [flags]    tidy what's already there
