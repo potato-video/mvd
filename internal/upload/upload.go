@@ -16,19 +16,29 @@
 //     same for every file of the folder and every time it's sent (here and
 //     on the Incoming page: FNV-1a 64 of its files' "path|size|mtime-ms" lines,
 //     sorted, joined by newlines), group_files how many files it has.
-//  2. PATCH /api/uploads/{id}, header Upload-Offset: the upload's offset,
-//     body: the next piece (up to 64 MB). 200 with the new offset (and done
-//     after the last). 409: wrong offset; the body has the right one.
-//  3. Anything else, or no answer: wait (longer each time), GET
-//     /api/uploads/{id} for the offset, and carry on from there.
+//  2. While offset < size: PATCH /api/uploads/{id}, headers Upload-Offset:
+//     the upload's offset, and Upload-Checksum: "crc32c " and the base64 of
+//     the piece's CRC-32C (Castagnoli, big-endian); body: the next piece (up
+//     to 64 MB). 200 with the new offset. 409: wrong offset; the body has
+//     the right one. A piece that doesn't all arrive or doesn't match is
+//     thrown away (460 for a mismatch), and sent again.
+//  3. Once offset == size: POST /api/uploads/{id}/finish. 200 with done
+//     (and path) once it's in; asking again gives the same answer. 409: not
+//     all there; the body has the offset.
+//  4. Anything else, or no answer: wait (longer each time), GET
+//     /api/uploads/{id} for the offset (or done), and carry on from there.
 //
 // Send a token, if the server has one, as Authorization: Bearer.
 package upload
 
 import (
+	"bytes"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"hash/fnv"
 	"io"
 	"io/fs"
@@ -204,17 +214,27 @@ func (c *Client) Send(it Item, kind string) error {
 		first = time.Second
 	}
 	offset, wait, lastGood := u.Offset, first, time.Now()
-	for offset < it.Size {
-		n := min(piece, it.Size-offset)
+	buf := make([]byte, min(piece, it.Size))
+	for {
 		var r upload
-		code, err := c.do("PATCH", "/api/uploads/"+u.ID, nil, io.NewSectionReader(f, offset, n), offset, &r)
-		switch {
-		case err == nil && code == 200:
-			offset, wait, lastGood = r.Offset, first, time.Now()
-			if r.Done {
-				tell(Progress{Sent: it.Size, Done: true, FolderDone: it.Group != "" && r.Path != ""})
-				return nil
+		var code int
+		var err error
+		finishing := offset >= it.Size
+		if finishing {
+			code, err = c.do("POST", "/api/uploads/"+u.ID+"/finish", nil, nil, 0, &r)
+		} else {
+			p := buf[:min(piece, it.Size-offset)]
+			if _, err := f.ReadAt(p, offset); err != nil {
+				return fmt.Errorf("%s: %w", it.Name, err)
 			}
+			code, err = c.do("PATCH", "/api/uploads/"+u.ID, nil, p, offset, &r)
+		}
+		switch {
+		case err == nil && code == 200 && r.Done:
+			tell(Progress{Sent: it.Size, Done: true, FolderDone: it.Group != "" && r.Path != ""})
+			return nil
+		case err == nil && code == 200 && !finishing:
+			offset, wait, lastGood = r.Offset, first, time.Now()
 			tell(Progress{Sent: offset})
 			continue
 		case errors.Is(err, ErrToken), code == http.StatusForbidden:
@@ -222,18 +242,23 @@ func (c *Client) Send(it Item, kind string) error {
 		case err == nil && code == 409:
 			offset = r.Offset // where it really got to
 			continue
-		case err == nil && code == 404:
+		case err == nil && code == 404 && !finishing:
 			return fmt.Errorf("%s: the server no longer has this upload (cancelled?)", it.Name)
 		case err == nil && (code == 413 || code == 507):
 			return fmt.Errorf("%s: %s", it.Name, orStatus(r.Error, code))
 		}
-		// No answer, or a bad one: wait, then ask where it got to.
+		// No answer, or a bad one: wait, then ask where it got to. (A server
+		// from before finish answers it 404 or 405, and GET says done once
+		// the last piece is in.)
 		if time.Since(lastGood) > giveUp {
 			return fmt.Errorf("%s: no progress for %s; send it again later to carry on from %s", it.Name,
 				giveUp, size(offset))
 		}
 		why := "connection lost"
-		if err == nil {
+		switch {
+		case err == nil && code == 460:
+			why = "a piece arrived damaged"
+		case err == nil:
 			why = orStatus(r.Error, code)
 		}
 		tell(Progress{Sent: offset, Note: fmt.Sprintf("%s; trying again in %s", why, wait)})
@@ -241,7 +266,7 @@ func (c *Client) Send(it Item, kind string) error {
 		wait = min(wait*2, 30*time.Second)
 		var q upload
 		if code, err := c.do("GET", "/api/uploads/"+u.ID, nil, nil, 0, &q); err == nil && code == 200 {
-			if q.Done { // all there: only the answer to the last piece was lost
+			if q.Done {
 				tell(Progress{Sent: it.Size, Done: true, FolderDone: it.Group != "" && q.Path != ""})
 				return nil
 			}
@@ -250,35 +275,33 @@ func (c *Client) Send(it Item, kind string) error {
 			return fmt.Errorf("%s: the server no longer has this upload (cancelled?)", it.Name)
 		}
 	}
-	return nil
 }
 
-// do makes a request: a JSON body, or a piece (from body, at offset).
-func (c *Client) do(method, path string, js any, body io.Reader, offset int64, out any) (int, error) {
+// crc32c is the table for a piece's Upload-Checksum.
+var crc32c = crc32.MakeTable(crc32.Castagnoli)
+
+// do makes a request: a JSON body, or a piece (at offset), or neither.
+func (c *Client) do(method, path string, js any, piece []byte, offset int64, out any) (int, error) {
 	var rd io.Reader
-	var n int64 = -1
 	if js != nil {
 		b, _ := json.Marshal(js)
-		rd, n = strings.NewReader(string(b)), int64(len(b))
-	} else if body != nil {
-		rd = body
-		if s, ok := body.(*io.SectionReader); ok {
-			n = s.Size()
-		}
+		rd = bytes.NewReader(b)
+	} else if piece != nil {
+		rd = bytes.NewReader(piece)
 	}
 	req, err := http.NewRequest(method, strings.TrimSuffix(c.Base, "/")+path, rd)
 	if err != nil {
 		return 0, err
 	}
-	if n >= 0 {
-		req.ContentLength = n
-	}
 	switch {
 	case js != nil:
 		req.Header.Set("Content-Type", "application/json")
-	case body != nil:
+	case piece != nil:
+		var sum [4]byte
+		binary.BigEndian.PutUint32(sum[:], crc32.Checksum(piece, crc32c))
 		req.Header.Set("Content-Type", "application/offset+octet-stream")
 		req.Header.Set("Upload-Offset", fmt.Sprint(offset))
+		req.Header.Set("Upload-Checksum", "crc32c "+base64.StdEncoding.EncodeToString(sum[:]))
 	}
 	if c.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Token)

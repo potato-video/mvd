@@ -101,10 +101,11 @@ tags:
     description: Only in builds with the `downloads` tag; 404 otherwise.
   - name: uploads
     description: |
-      Files sent into the import folder in pieces, resumable. Start one, then
-      PATCH pieces at the offset the server has; on any trouble, GET it to
-      find that offset and carry on. Unfinished uploads untouched for a week
-      are cleared away. With `[server] uploads = false`, or in a build without
+      Files sent into the import folder in pieces, resumable. Start one, PATCH
+      pieces at the offset the server has, then (API level 2) finish it; on
+      any trouble, GET it to find that offset and carry on. Unfinished uploads
+      untouched for a week are cleared away; one with every byte in that
+      wasn't finished is filed by the hourly sweep. With `[server] uploads = false`, or in a build without
       the `files` tag, every one of these answers 404.
   - name: pairing
     description: |
@@ -831,7 +832,8 @@ paths:
       description: |
         One that finished lately (for a week) answers as it finished, with
         `done` and `offset` at its size, so a client whose answer to the
-        last piece was lost hears that it's all there.
+        last piece was lost hears that it's all there. `offset` at the size
+        without `done` means it's all there but not yet filed: finish it.
       operationId: getUpload
       responses:
         "200":
@@ -846,17 +848,31 @@ paths:
       description: |
         The body is written at `Upload-Offset`, which must be the upload's
         `offset` (else 409, with the upload, to carry on from its offset).
-        At most 64 MB a piece, and no more than is left. Whatever of a piece
-        arrives is kept, even if the connection drops part way. The last byte
-        finishes the upload: it moves to the import folder and `done` is set.
-        A piece for an upload that finished lately answers as it finished,
-        as `GET` does.
+        At most 64 MB a piece, and no more than is left.
+
+        Without `Upload-Checksum`, whatever of a piece arrives is kept, even
+        if the connection drops part way. With it (API level 2), a piece is
+        kept only if all of it arrives and it matches; if not, none of it is
+        kept, and the answer (400 cut short, 460 a mismatch) has the offset
+        to send it from again.
+
+        The last byte finishes the upload, as `finish` does: it moves to the
+        import folder and `done` is set. Clients should still `finish` when
+        they haven't heard `done`. A piece for an upload that finished lately
+        answers as it finished, as `GET` does.
       operationId: uploadPiece
       parameters:
         - name: Upload-Offset
           in: header
           required: true
           schema: { type: integer, format: int64 }
+        - name: Upload-Checksum
+          in: header
+          description: |
+            API level 2. `crc32c` and the base64 of the piece's CRC-32C
+            (Castagnoli), its four bytes big-endian, as tus sends it. Any
+            other kind is refused (400).
+          schema: { type: string, example: "crc32c 4waSgw==" }
       requestBody:
         required: true
         content:
@@ -869,14 +885,13 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Upload" }
         "400":
-          description: The piece was cut short; `offset` is where it got to
+          description: |
+            The piece was cut short; `offset` is where it got to (with a
+            checksum, where it was before). Or an `Upload-Checksum` that
+            isn't `crc32c`, with no `offset`.
           content:
             application/json:
-              schema:
-                type: object
-                properties:
-                  error: { type: string }
-                  offset: { type: integer, format: int64 }
+              schema: { $ref: "#/components/schemas/PieceError" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409":
           description: Not at the upload's offset
@@ -888,6 +903,13 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
+        "460":
+          description: |
+            API level 2. The piece didn't match its `Upload-Checksum`, so none
+            of it was kept; `offset` is where to send it from again.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PieceError" }
     delete:
       tags: [uploads]
       summary: Cancel an upload, or a folder (by its group)
@@ -897,6 +919,41 @@ paths:
         "204":
           description: Gone
         "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/uploads/{id}/finish:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, pattern: "^[0-9a-f]{16}$" }
+    post:
+      tags: [uploads]
+      summary: Finish an upload that's all there
+      description: |
+        API level 2. Files it: it moves to the import folder (or, in a
+        folder, is held until the rest are in), and the answer is `done`,
+        with `path` once it's in the import folder. Asking again, or after the
+        last piece already finished it, gives the same answer, so it's safe
+        to repeat when an answer is lost. It waits for any piece still
+        arriving.
+      operationId: finishUpload
+      responses:
+        "200":
+          description: Done
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Upload" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: Not all there; carry on from `offset`
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Upload" }
+        "500":
+          description: All there, but it couldn't be moved into the import folder (try again)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
 
   /api/downloads:
     get:
@@ -1476,6 +1533,13 @@ components:
       required: [error]
       properties:
         error: { type: string }
+
+    PieceError:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+        offset: { type: integer, format: int64, description: "Where to send the piece from again" }
 
     Kind:
       type: string

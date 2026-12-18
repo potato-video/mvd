@@ -234,6 +234,7 @@ var routeLevels = map[string]level{
 	"POST /api/uploads":                  admin,
 	"GET /api/uploads/{id}":              admin,
 	"PATCH /api/uploads/{id}":            admin,
+	"POST /api/uploads/{id}/finish":      admin,
 	"DELETE /api/uploads/{id}":           admin,
 	"GET /incoming":                      admin,
 	"GET /ui/incoming":                   admin,

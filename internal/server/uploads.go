@@ -3,12 +3,14 @@
 package server
 
 import (
+	"bytes"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
+	"hash/crc32"
 	"io"
 	"net/http"
 	"os"
@@ -30,6 +32,7 @@ import (
 //	GET    /api/uploads       the unfinished ones
 //	GET    /api/uploads/{id}  one, with how much has arrived
 //	PATCH  /api/uploads/{id}  a piece: the body, written at Upload-Offset
+//	POST   /api/uploads/{id}/finish  file it, once it's all there
 //	DELETE /api/uploads/{id}  give up on it
 //
 // An upload lives in the import folder's .uploads (which the import never
@@ -39,9 +42,19 @@ import (
 // make sparse files, so that would make the router write the whole size in
 // zeros first. ([server] upload_preallocate = true sets it up front, which on a
 // drive that can do it quickly reserves the space and keeps the file in one
-// piece; then the offset is kept in the record instead.) When the last byte
-// is in, the file moves to the import folder (movies/ or tv/ when the kind
-// is given), where an import takes it.
+// piece; then the offset is kept in the record instead.)
+//
+// Finishing moves the file into the import folder (movies/ or tv/ when the
+// kind is given), where an import takes it, and swaps <id>.json for
+// <id>.done: what the upload was, and where it went. That's the one way an
+// upload is filed, and asking again answers from <id>.done, so a client
+// that missed the answer just asks again. A client finishes once it has
+// sent the last byte; the last byte also finishes it, for clients from
+// before there was a finish step.
+//
+// A piece may come with a CRC-32C (Upload-Checksum, as tus): then it's kept
+// only if it all arrives and matches, and otherwise sent again, so what's
+// filed is what was sent. Without one, what arrives of a piece is kept.
 //
 // The body is read as it comes, straight to the file through a small
 // buffer ([server] upload_buffer, 256KB): never a multipart form, which Go would
@@ -127,6 +140,7 @@ func (sv *Server) uploadRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/uploads", on(sv.apiStartUpload))
 	mux.HandleFunc("GET /api/uploads/{id}", on(sv.apiUpload))
 	mux.HandleFunc("PATCH /api/uploads/{id}", on(sv.apiUploadPiece))
+	mux.HandleFunc("POST /api/uploads/{id}/finish", on(sv.apiFinishUpload))
 	mux.HandleFunc("DELETE /api/uploads/{id}", on(sv.apiCancelUpload))
 }
 
@@ -202,9 +216,10 @@ func (sv *Server) listUploads() []uploadView {
 	return out
 }
 
-// sweepUploads removes what listUploads leaves out: uploads and folders
-// untouched for uploadMaxAge, finished ones forgotten after it, and data
-// whose record was never written. It holds the start lock, so no upload is
+// sweepUploads files uploads with every byte in that weren't filed (their
+// client went, or filing failed), and removes what listUploads leaves out:
+// uploads and folders untouched for uploadMaxAge, finished ones forgotten
+// after it, and data whose record was never written. It holds the start lock, so no upload is
 // part way through starting.
 func (sv *Server) sweepUploads() {
 	if sv.cfg.ImportDir == "" {
@@ -223,14 +238,34 @@ func (sv *Server) sweepUploads() {
 		if !ok {
 			continue
 		}
-		if v, err := sv.readUpload(id); err == nil && time.Since(v.Updated) > uploadMaxAge {
-			unlock := sv.ups.lock(id)
+		v, err := sv.readUpload(id)
+		stale := time.Since(v.Updated) > uploadMaxAge
+		if err != nil || (v.Offset < v.Size && !stale) {
+			continue // not waiting on a piece arriving, which may take a while
+		}
+		unlock := sv.ups.lock(id)
+		if v.Offset == v.Size {
+			_, _, err = sv.finishUpload(id) // if it can't be yet, the next sweep tries again
+		}
+		if (v.Offset < v.Size || err != nil) && stale {
 			sv.removeUpload(id)
-			unlock()
+		}
+		unlock()
+	}
+	for _, e := range ents { // folders all in whose move failed
+		if g, ok := strings.CutSuffix(e.Name(), ".group"); ok && validUploadID(g) {
+			sv.retryGroup(g)
 		}
 	}
 	sv.sweepGroups()
-	sv.sweepDone()
+	for _, e := range ents {
+		if _, ok := strings.CutSuffix(e.Name(), ".done"); ok {
+			if info, err := e.Info(); err == nil && time.Since(info.ModTime()) > uploadMaxAge {
+				os.Remove(filepath.Join(sv.uploadDir(), e.Name()))
+			}
+		}
+	}
+	os.RemoveAll(filepath.Join(sv.uploadDir(), "done")) // where finished uploads were kept before <id>.done
 }
 
 // sweepUploadsEvery runs sweepUploads now and every d until stop closes.
@@ -316,10 +351,10 @@ func (sv *Server) apiUpload(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		id := r.PathValue("id")
 		if validUploadID(id) {
-			sv.ups.lock(id)() // a piece may be finishing it this moment: let it
+			sv.ups.lock(id)() // it may be being filed this moment: let it
 		}
-		if f, ok := sv.finished(id); ok {
-			writeJSON(w, f)
+		if d, ok := sv.readDone(id); ok {
+			writeJSON(w, d)
 			return
 		}
 		uploadError(w, http.StatusNotFound, "no such upload (finished, cancelled or too old)")
@@ -364,16 +399,17 @@ func (sv *Server) apiStartUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	m.Name = name
 
-	defer sv.ups.lock("")() // one start at a time, so the same file can't start twice
-	if d, ok := sv.wasDone(m); ok {
-		writeJSON(w, uploadView{uploadMeta: m, Offset: m.Size, Updated: d.At, Done: true, Already: true, Path: d.Path})
+	defer sv.ups.lock("")()          // one start at a time, so the same file can't start twice
+	if d, ok := sv.findDone(m); ok { // in already: sent before the tab closed, say
+		writeJSON(w, d)
 		return
 	}
 	if m.Group != "" {
-		if v, ok := sv.groupHas(m); ok { // in already: sent before the tab closed
-			writeJSON(w, v)
+		if d, ok := sv.putBy(m); ok {
+			writeJSON(w, d)
 			return
 		}
+		sv.noteGroup(m)
 	}
 	if m.Fingerprint != "" {
 		for _, v := range sv.listUploads() {
@@ -421,24 +457,51 @@ func (sv *Server) apiStartUpload(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(uploadView{uploadMeta: m, Updated: m.Started})
 }
 
+// statusChecksumMismatch answers a piece that didn't match its
+// Upload-Checksum, as tus does.
+const statusChecksumMismatch = 460
+
+// pieceChecksum reads a piece's Upload-Checksum: "crc32c <base64>", as tus
+// sends it. ok is false if there's one the server can't use.
+func pieceChecksum(r *http.Request) (want []byte, ok bool) {
+	h := r.Header.Get("Upload-Checksum")
+	if h == "" {
+		return nil, true
+	}
+	alg, sum, _ := strings.Cut(h, " ")
+	want, err := base64.StdEncoding.DecodeString(sum)
+	if alg != "crc32c" || err != nil || len(want) != crc32.Size {
+		return nil, false
+	}
+	return want, true
+}
+
 // apiUploadPiece writes a piece at Upload-Offset, which must be where the
-// file has got to (else 409, with where that is). Whatever of the piece
-// arrives is kept, even if the connection goes part way: the next piece
-// starts from there. The last byte finishes it.
+// file has got to (else 409, with where that is). Without an
+// Upload-Checksum, whatever of the piece arrives is kept, even if the
+// connection goes part way, and the next piece starts from there. With
+// one, a piece is kept only if it all arrives and matches: if not, it's
+// thrown away, and the answer (460 for a mismatch) has the offset to send
+// it from again. The last byte finishes it, as finish does.
 func (sv *Server) apiUploadPiece(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if !validUploadID(id) {
 		uploadError(w, http.StatusNotFound, "no such upload")
 		return
 	}
+	want, ok := pieceChecksum(r)
+	if !ok {
+		uploadError(w, http.StatusBadRequest, `Upload-Checksum should be "crc32c <base64>"`)
+		return
+	}
 	defer sv.ups.lock(id)()
 	v, rec, err := sv.readRecord(id)
 	if err != nil {
-		if f, ok := sv.finished(id); ok { // the answer to its last piece went astray
-			writeJSON(w, f)
+		if d, ok := sv.readDone(id); ok { // the answer to its last piece went astray
+			writeJSON(w, d)
 			return
 		}
-		uploadError(w, http.StatusNotFound, "no such upload (finished, cancelled or too old)")
+		uploadError(w, http.StatusNotFound, "no such upload (cancelled or too old)")
 		return
 	}
 	off, err := strconv.ParseInt(r.Header.Get("Upload-Offset"), 10, 64)
@@ -470,12 +533,29 @@ func (sv *Server) apiUploadPiece(w http.ResponseWriter, r *http.Request) {
 		buf = 256 << 10
 	}
 	limit := min(left, maxPiece)
-	n, copyErr := io.CopyBuffer(f, io.LimitReader(r.Body, limit), make([]byte, buf))
+	sum := crc32.New(crc32.MakeTable(crc32.Castagnoli))
+	n, copyErr := io.CopyBuffer(io.MultiWriter(f, sum), io.LimitReader(r.Body, limit), make([]byte, buf))
 	if copyErr == nil && n == limit {
 		var one [1]byte // more than expected, with no Content-Length to have said so?
 		if k, _ := r.Body.Read(one[:]); k > 0 {
 			copyErr = errors.New("more than expected")
 		}
+	}
+	if want != nil && (copyErr != nil || !bytes.Equal(sum.Sum(nil), want)) {
+		// Thrown away: the client sends it all again.
+		if !rec.Preallocated {
+			f.Truncate(v.Offset)
+			f.Sync()
+		}
+		f.Close()
+		code, why := statusChecksumMismatch, "piece didn't match its checksum"
+		if copyErr != nil {
+			code, why = http.StatusBadRequest, "piece cut short: "+copyErr.Error()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		json.NewEncoder(w).Encode(map[string]any{"error": why, "offset": v.Offset})
+		return
 	}
 	syncErr := f.Sync()
 	f.Close()
@@ -497,138 +577,170 @@ func (sv *Server) apiUploadPiece(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if v.Offset == v.Size {
-		path, err := sv.finishUpload(v)
-		if err != nil {
-			uploadError(w, http.StatusInternalServerError, "all arrived, but couldn't move it into the import folder: "+err.Error())
-			return
-		}
-		v.Done, v.Path = true, path
-		sv.markFinished(v)
+		sv.answerFinish(w, id)
+		return
 	}
 	writeJSON(w, v)
 }
 
-// finishUpload moves a complete upload into the import folder, under a name
-// of its own (a number added if the name's taken), and lets the
-// auto-import know.
-func (sv *Server) finishUpload(v uploadView) (string, error) {
-	if v.Group != "" {
-		return sv.finishInGroup(v)
+// apiFinishUpload files an upload that's all there: 200 with where it went
+// (done, path), the same however often it's asked; 409 with the upload if
+// some of it hasn't arrived.
+func (sv *Server) apiFinishUpload(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !validUploadID(id) {
+		uploadError(w, http.StatusNotFound, "no such upload")
+		return
 	}
+	defer sv.ups.lock(id)()
+	sv.answerFinish(w, id)
+}
+
+// answerFinish finishes upload id and answers with how it went. (Called
+// with id's lock held.)
+func (sv *Server) answerFinish(w http.ResponseWriter, id string) {
+	v, code, err := sv.finishUpload(id)
+	switch {
+	case err != nil:
+		uploadError(w, code, err.Error())
+	case code == http.StatusConflict:
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		json.NewEncoder(w).Encode(v)
+	default:
+		writeJSON(w, v)
+	}
+}
+
+// finishUpload files upload id if all of it is in and it isn't yet, and
+// returns it as it then is, with 200; 409 and the upload if it isn't all
+// in; or an error with its status. (Called with id's lock held.)
+func (sv *Server) finishUpload(id string) (uploadView, int, error) {
+	if d, ok := sv.readDone(id); ok {
+		if d.Group == "" || d.Path != "" {
+			return d, http.StatusOK, nil
+		}
+		// Put by: if that made its folder whole, but moving it failed, try again.
+		if err := sv.retryGroup(d.Group); err != nil {
+			return d, http.StatusInternalServerError, errors.New("all arrived, but couldn't move the folder into the import folder: " + err.Error())
+		}
+		d, _ = sv.readDone(id)
+		return d, http.StatusOK, nil
+	}
+	v, _, err := sv.readRecord(id)
+	if err != nil {
+		return v, http.StatusNotFound, errors.New("no such upload (cancelled or too old)")
+	}
+	if v.Offset < v.Size {
+		return v, http.StatusConflict, nil
+	}
+	if v.Group != "" {
+		err = sv.finishInGroup(v)
+	} else {
+		err = sv.fileUpload(v)
+	}
+	if err != nil {
+		return v, http.StatusInternalServerError, errors.New("all arrived, but couldn't move it into the import folder: " + err.Error())
+	}
+	d, ok := sv.readDone(id)
+	if !ok {
+		return v, http.StatusInternalServerError, errors.New("filed, but couldn't keep a record of it")
+	}
+	return d, http.StatusOK, nil
+}
+
+// fileUpload moves a complete upload into the import folder, under a name
+// of its own (a number added if the name's taken), records where it went,
+// and lets the auto-import know.
+func (sv *Server) fileUpload(v uploadView) error {
 	dir := sv.targetDir(v.Kind)
 	if err := os.MkdirAll(dir, 0o777); err != nil {
-		return "", err
+		return err
 	}
 	unlock := sv.ups.lock("finish") // so two finishing can't both find a name free
 	dst := freeName(dir, v.Name, false)
 	err := os.Rename(filepath.Join(sv.uploadDir(), v.ID+".part"), dst)
 	unlock()
 	if err != nil {
-		return "", err
+		return err
+	}
+	v.Done, v.Path, v.Updated = true, dst, time.Now()
+	err = sv.writeDone(v)
+	sv.uploaded(dst)
+	return err
+}
+
+// A finished upload is remembered for uploadMaxAge as <id>.done: the
+// upload as it finished, with where it went. Asking about it again (GET,
+// another piece, finish) answers from that, so a client whose answer to
+// the last piece was lost hears it's done; and starting the same thing
+// again (the tab closed just as it finished, or mvd upload run twice)
+// finds it, by fingerprint or by its path in a folder, and says it's in
+// already rather than sending it twice. A file of a folder still waiting
+// for the rest of it has a <id>.done with no path: it's put by.
+
+func (sv *Server) doneFile(id string) string { return filepath.Join(sv.uploadDir(), id+".done") }
+
+// writeDone records a finished upload, and drops its unfinished record.
+func (sv *Server) writeDone(v uploadView) error {
+	v.Offset = v.Size
+	b, _ := json.Marshal(v)
+	if err := library.WriteFileAtomic(sv.doneFile(v.ID), b, 0o666); err != nil {
+		return err
 	}
 	os.Remove(filepath.Join(sv.uploadDir(), v.ID+".json"))
-	sv.markDone(v.uploadMeta, dst)
-	sv.uploaded(dst)
-	return dst, nil
+	return nil
 }
 
-// Finished uploads are remembered for uploadMaxAge (in .uploads/done, by
-// fingerprint, or a folder's group), so sending the same thing again (the
-// tab closed just as it finished, or mvd upload run twice) says it's in
-// already rather than sending it twice.
-type doneRecord struct {
-	Path string    `json:"path"`
-	At   time.Time `json:"at"`
-}
-
-func doneKey(m uploadMeta) string {
-	switch {
-	case m.Group != "":
-		return "g" + m.Group
-	case m.Fingerprint != "":
-		h := fnv.New64a()
-		fmt.Fprintf(h, "%s\x00%d", m.Fingerprint, m.Size)
-		return fmt.Sprintf("f%016x", h.Sum64())
-	}
-	return ""
-}
-
-func (sv *Server) markDone(m uploadMeta, path string) {
-	k := doneKey(m)
-	if k == "" {
-		return
-	}
-	os.MkdirAll(filepath.Join(sv.uploadDir(), "done"), 0o777)
-	b, _ := json.Marshal(doneRecord{Path: path, At: time.Now()})
-	os.WriteFile(filepath.Join(sv.uploadDir(), "done", k), b, 0o666)
-}
-
-// wasDone is where an upload like m went, if it finished lately.
-func (sv *Server) wasDone(m uploadMeta) (doneRecord, bool) {
-	var d doneRecord
-	k := doneKey(m)
-	if k == "" {
-		return d, false
-	}
-	b, err := os.ReadFile(filepath.Join(sv.uploadDir(), "done", k))
-	if err != nil || json.Unmarshal(b, &d) != nil || time.Since(d.At) > uploadMaxAge {
-		return d, false
-	}
-	return d, true
-}
-
-// markFinished remembers a finished upload by its ID too (in .uploads/done,
-// "i" and the ID), so a client whose answer to the last piece was lost,
-// asking where it got to, hears it's done rather than that there's no such
-// upload.
-func (sv *Server) markFinished(v uploadView) {
-	os.MkdirAll(filepath.Join(sv.uploadDir(), "done"), 0o777)
-	b, _ := json.Marshal(v)
-	os.WriteFile(filepath.Join(sv.uploadDir(), "done", "i"+v.ID), b, 0o666)
-}
-
-// finished is upload id as it finished, if it did lately.
-func (sv *Server) finished(id string) (uploadView, bool) {
+// readDone is upload id as it finished, if it did lately; for a file of a
+// folder still waiting for the rest, with how many of it are in.
+func (sv *Server) readDone(id string) (uploadView, bool) {
 	var v uploadView
 	if !validUploadID(id) || sv.cfg.ImportDir == "" {
 		return v, false
 	}
-	p := filepath.Join(sv.uploadDir(), "done", "i"+id)
-	info, err := os.Stat(p)
+	info, err := os.Stat(sv.doneFile(id))
 	if err != nil || time.Since(info.ModTime()) > uploadMaxAge {
 		return v, false
 	}
-	b, err := os.ReadFile(p)
+	b, err := os.ReadFile(sv.doneFile(id))
 	if err != nil || json.Unmarshal(b, &v) != nil || !v.Done {
 		return v, false
+	}
+	if v.Group != "" && v.Path == "" {
+		v.GroupDone = sv.groupCount(v.Group)
 	}
 	return v, true
 }
 
-// forgetFinished forgets the files of folder g that were put by, now it's
-// cancelled: they weren't filed after all.
-func (sv *Server) forgetFinished(g string) {
-	dir := filepath.Join(sv.uploadDir(), "done")
-	ents, _ := os.ReadDir(dir)
+// eachDone calls f with each upload finished lately.
+func (sv *Server) eachDone(f func(uploadView)) {
+	ents, _ := os.ReadDir(sv.uploadDir())
 	for _, e := range ents {
-		if id, ok := strings.CutPrefix(e.Name(), "i"); ok {
-			if v, ok := sv.finished(id); ok && v.Group == g {
-				os.Remove(filepath.Join(dir, e.Name()))
+		if id, ok := strings.CutSuffix(e.Name(), ".done"); ok {
+			if v, ok := sv.readDone(id); ok {
+				f(v)
 			}
 		}
 	}
-	os.Remove(dir) // only if that leaves it empty
 }
 
-// sweepDone forgets finished uploads older than uploadMaxAge.
-func (sv *Server) sweepDone() {
-	dir := filepath.Join(sv.uploadDir(), "done")
-	ents, _ := os.ReadDir(dir)
-	for _, e := range ents {
-		if info, err := e.Info(); err == nil && time.Since(info.ModTime()) > uploadMaxAge {
-			os.Remove(filepath.Join(dir, e.Name()))
+// findDone is a finished upload of the same file as m, if there is one:
+// the same path in the same folder, or the same fingerprint and size.
+// Already is set when it's in the import folder, not put by.
+func (sv *Server) findDone(m uploadMeta) (uploadView, bool) {
+	var found uploadView
+	ok := false
+	sv.eachDone(func(v uploadView) {
+		switch {
+		case ok:
+		case m.Group != "" && v.Group == m.Group && v.Name == m.Name && v.Size == m.Size,
+			m.Group == "" && m.Fingerprint != "" && v.Group == "" && v.Fingerprint == m.Fingerprint && v.Size == m.Size:
+			found, ok = v, true
 		}
-	}
+	})
+	found.Already = ok && found.Path != ""
+	return found, ok
 }
 
 // uploaded notes a finished file or folder in the import folder: whole, so

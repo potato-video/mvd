@@ -558,9 +558,23 @@ and `internal/upload` (the client side, used by `mvd upload`).
   than a download.
 - **The protocol** is like tus, but our own: start with `POST /api/uploads`
   (the same fingerprint finds an unfinished upload), `PATCH` pieces at
-  `Upload-Offset`, and `GET` to find where it got to. The `.part` file's
-  size on disk is the offset, so there's no second record to keep in step.
-  A piece cut short keeps what arrived.
+  `Upload-Offset`, `POST .../finish` once they're all sent, and `GET` to
+  find where it got to. The `.part` file's size on disk is the offset, so
+  there's no second record to keep in step.
+- **Finishing is explicit.** The last byte still files the upload (old
+  clients count on it), but a client never infers "done" from the offset:
+  it asks `finish`, which waits for any piece still arriving (it takes the
+  upload's lock), is the same however often it's asked, and says done
+  only once the file is in. Before this, clients stopped when `GET` showed
+  every byte, which could be before the last piece was filed
+  (`TestUploadClientLateLast`).
+- **Checksums:** with `Upload-Checksum: crc32c <base64>` (as tus), the
+  server hashes a piece as it writes it, and keeps it only if it all
+  arrived and matches. Otherwise it truncates the `.part` back (or, when
+  preallocated, doesn't move `Written`) and answers 460 or 400 with the
+  offset, and the client sends the piece again (`TestUploadChecksum`,
+  `TestUploadClientDamaged`). Without the header, a piece cut short keeps
+  what arrived, as before. Both clients send one.
 - **For the router:** the body goes straight to the file through one
   `upload_buffer` (256 KB), never a multipart form. Pieces only append,
   since setting the size first on exFAT means writing zeros
@@ -575,15 +589,22 @@ and `internal/upload` (the client side, used by `mvd upload`).
   files' paths, sizes and times), the same every time, and names each file
   by its path in the folder. Finished files wait in `.uploads/<group>.d`.
   When all `group_files` are in, the folder moves into the import folder in
-  one rename. A file of the group already in answers `done` at start, so a
-  second drop skips it. The page and `mvd upload` compute the same group id.
-- **Finished uploads are remembered for a week** (`.uploads/done`, by
-  fingerprint or group), so sending again is a no-op, not a duplicate.
-  And by ID (`i<id>`), so when the answer to the last piece is lost, asking
-  where the upload got to (`GET`, or the piece again) says it's done, not
-  that there's no such upload (`TestUploadClientLostDone`).
-- **Clearing up** is `sweepUploads`, at startup and hourly: uploads and
-  folders untouched for a week, finished ones remembered longer, a
+  one rename. A file of the group already in answers `done` at start (by
+  its `.done`, or else by its path and size in `<group>.d`), so a second
+  drop skips it. If the move fails, finishing a file of it again retries,
+  as does the sweep (`TestUploadFolderMoveFails`). The page and `mvd upload` compute the same group id.
+- **One record per upload:** `<id>.json` while it's arriving, then
+  `<id>.done` (written before the `.json` goes) once it's filed or put by
+  in its folder, with its `path` once in the import folder. The `.done`
+  stays a week, so starting the same file again (same fingerprint, or
+  group and name) is a no-op, not a duplicate, and asking about the upload
+  (`GET`, finish, or the piece again) says it's done, not that there's no
+  such upload (`TestUploadClientLostDone`).
+- **Clearing up** is `sweepUploads`, at startup and hourly. It files an
+  upload with every byte in that wasn't filed (a client gone before
+  finishing, or a move that failed: `TestSweepFilesComplete`), waiting only
+  on uploads it files or clears, not on pieces arriving, and clears
+  uploads and folders untouched for a week, `.done` records a week old, a
   `.part` whose record was never written, and a `<group>.d` with no
   `.group` and nothing of it going. It holds the start lock, since a
   start makes the `.part` before its record. Cancelling a folder takes the

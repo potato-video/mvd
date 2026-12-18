@@ -2,8 +2,9 @@
 // browser's uploads overlaid on the server's list.
 //
 // Each file goes to /api/uploads in pieces, one file at a time: start it
-// (or, for a file already part sent, find where it got to), then send
-// pieces from there. A piece that fails is retried after a pause that
+// (or, for a file already part sent, find where it got to), send pieces
+// from there, each with its checksum, then finish it, which files it and
+// says done. A piece that fails is retried after a pause that
 // grows, from wherever the server says it got to, so a dropped connection
 // or a laptop asleep for a while costs a piece, not the file.
 //
@@ -333,43 +334,61 @@
     let wait = 1000;
     const t0 = Date.now(), from = offset;
     item.done = offset;
-    while (offset < f.size && !item.cancelled) {
-      const end = Math.min(offset + PIECE, f.size);
+    const fail = (status) => status === 460 ? 'a piece arrived damaged' : 'connection lost';
+    // Each piece in turn, then finish: the server files it, and says done.
+    while (!item.cancelled) {
+      const finishing = offset >= f.size;
       let res;
-      try {
-        res = await piece(item, offset, f.slice(offset, end), (sent) => {
-          const done = offset + sent, secs = (Date.now() - t0) / 1000;
-          item.done = done;
-          item.rate = secs > 2 ? (done - from) / secs : 0;
-          item.note = '';
-          update(item);
-        });
-      } catch (e) {
-        res = null; // no answer: the connection's gone, or it stalled
+      if (finishing) {
+        try {
+          const r = await fetch('/api/uploads/' + item.id + '/finish', { method: 'POST' });
+          res = { status: r.status, body: await json(r) };
+        } catch (e) {
+          res = null;
+        }
+      } else {
+        const data = new Uint8Array(await f.slice(offset, Math.min(offset + PIECE, f.size)).arrayBuffer());
+        try {
+          res = await piece(item, offset, data, (sent) => {
+            const done = offset + sent, secs = (Date.now() - t0) / 1000;
+            item.done = done;
+            item.rate = secs > 2 ? (done - from) / secs : 0;
+            item.note = '';
+            update(item);
+          });
+        } catch (e) {
+          res = null; // no answer: the connection's gone, or it stalled
+        }
       }
       if (item.cancelled) return;
-      if (res && res.status === 200) {
+      if (res && res.status === 200 && res.body.done) break;
+      if (res && res.status === 200 && !finishing) {
         offset = res.body.offset;
         wait = 1000;
-        if (res.body.done) break;
         continue;
       }
-      if (res && res.status === 404) throw new Error('the server no longer has this upload (canceled?)');
+      if (res && res.status === 404 && !finishing) throw new Error('the server no longer has this upload (canceled?)');
       if (res && (res.status === 507 || res.status === 413)) throw new Error(res.body.error);
-      if (res && (res.status === 409 || res.status === 400) && typeof res.body.offset === 'number') {
+      if (res && res.status === 409 && typeof res.body.offset === 'number') {
         offset = res.body.offset; // where it really got to
-        if (res.status === 409) continue;
+        continue;
       }
       // Something went wrong: wait, then ask the server where it got to.
+      // (A server from before finish answers it 404 or 405, and says done
+      // once the last piece is in.)
       item.rate = 0;
-      item.note = 'connection lost at ' + fmtSize(offset) + '; trying again in ' + Math.round(wait / 1000) + 's';
+      item.note = fail(res && res.status) + ' at ' + fmtSize(offset) + '; trying again in ' + Math.round(wait / 1000) + 's';
       update(item);
       await sleep(wait);
       wait = Math.min(wait * 2, 30000);
       try {
         const q = await fetch('/api/uploads/' + item.id);
         if (q.status === 404) throw new Error('the server no longer has this upload (canceled?)');
-        if (q.ok) offset = (await q.json()).offset;
+        if (q.ok) {
+          const b = await q.json();
+          if (b.done) break; // all there: only the answer was lost
+          offset = b.offset;
+        }
       } catch (e) {
         if (String(e.message).startsWith('the server')) throw e;
       }
@@ -377,9 +396,29 @@
     if (!item.cancelled) refresh(); // in the import folder now: the list shows it there
   }
 
+  // CRC32C_TABLE is for checksum: CRC-32C (Castagnoli), as the server checks.
+  const CRC32C_TABLE = (() => {
+    const t = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? (c >>> 1) ^ 0x82F63B78 : c >>> 1;
+      t[n] = c >>> 0;
+    }
+    return t;
+  })();
+
+  // checksum is a piece's Upload-Checksum: "crc32c " and the base64 of its
+  // CRC-32C, big-endian.
+  function checksum(data) {
+    let c = 0xFFFFFFFF;
+    for (let i = 0; i < data.length; i++) c = CRC32C_TABLE[(c ^ data[i]) & 0xFF] ^ (c >>> 8);
+    c = (c ^ 0xFFFFFFFF) >>> 0;
+    return 'crc32c ' + btoa(String.fromCharCode(c >>> 24, (c >>> 16) & 0xFF, (c >>> 8) & 0xFF, c & 0xFF));
+  }
+
   // piece sends one piece with XMLHttpRequest, for its upload progress
   // (fetch has none), and resolves with the status and the server's JSON.
-  function piece(item, offset, blob, progress) {
+  function piece(item, offset, data, progress) {
     return new Promise((resolve, reject) => {
       const x = new XMLHttpRequest();
       item.xhr = x;
@@ -389,6 +428,7 @@
       x.open('PATCH', '/api/uploads/' + item.id);
       x.setRequestHeader('Upload-Offset', String(offset));
       x.setRequestHeader('Content-Type', 'application/offset+octet-stream');
+      x.setRequestHeader('Upload-Checksum', checksum(data));
       x.upload.onprogress = (e) => { last = Date.now(); progress(e.loaded); };
       x.onload = () => {
         end();
@@ -397,7 +437,7 @@
         resolve({ status: x.status, body });
       };
       x.onerror = x.onabort = x.ontimeout = () => { end(); reject(new Error('network')); };
-      x.send(blob);
+      x.send(data);
     });
   }
 

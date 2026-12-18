@@ -76,16 +76,9 @@ func (sv *Server) readGroup(g string) (uploadGroup, bool) {
 	return ug, err == nil && json.Unmarshal(b, &ug) == nil
 }
 
-// groupHas says whether a file of a group is in already (finished before,
-// say, the tab closed), and if not, records the group, as this upload
-// starts. (Called with the start lock held.)
-func (sv *Server) groupHas(m uploadMeta) (uploadView, bool) {
-	p := filepath.Join(sv.groupDir(m.Group), filepath.FromSlash(m.Name))
-	if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() && st.Size() == m.Size {
-		v := uploadView{uploadMeta: m, Offset: m.Size, Updated: st.ModTime(), Done: true}
-		v.GroupDone = sv.groupCount(m.Group)
-		return v, true
-	}
+// noteGroup records the group a file belongs to, as its upload starts.
+// (Called with the start lock held.)
+func (sv *Server) noteGroup(m uploadMeta) {
 	ug, ok := sv.readGroup(m.Group)
 	if !ok {
 		ug = uploadGroup{Group: m.Group, Kind: m.Kind, Started: time.Now()}
@@ -94,7 +87,20 @@ func (sv *Server) groupHas(m uploadMeta) (uploadView, bool) {
 	b, _ := json.Marshal(ug)
 	os.MkdirAll(sv.uploadDir(), 0o777)
 	os.WriteFile(sv.groupFile(m.Group), b, 0o666)
-	return uploadView{}, false
+}
+
+// putBy finds a file of a folder put by already, at its path and size,
+// for when its <id>.done is gone (put by before there were those, or
+// forgotten while the rest of the folder took more than uploadMaxAge).
+// (Called with the start lock held.)
+func (sv *Server) putBy(m uploadMeta) (uploadView, bool) {
+	p := filepath.Join(sv.groupDir(m.Group), filepath.FromSlash(m.Name))
+	st, err := os.Stat(p)
+	if err != nil || !st.Mode().IsRegular() || st.Size() != m.Size {
+		return uploadView{}, false
+	}
+	return uploadView{uploadMeta: m, Offset: m.Size, Updated: st.ModTime(), Done: true,
+		GroupDone: sv.groupCount(m.Group)}, true
 }
 
 // groupCount is how many of a group's files are in.
@@ -110,52 +116,91 @@ func (sv *Server) groupCount(g string) int {
 }
 
 // finishInGroup puts a finished file by, at its path in the group's
-// folder, and once the group is all in, moves the folder into the import
-// folder. The path is the folder's in the import folder, once it's there.
-func (sv *Server) finishInGroup(v uploadView) (string, error) {
+// folder, with a <id>.done of no path; and once the group is all in, moves
+// the folder into the import folder, and gives each of its files' <id>.done
+// the folder's path there.
+func (sv *Server) finishInGroup(v uploadView) error {
 	defer sv.ups.lock("group " + v.Group)()
 	part := filepath.Join(sv.uploadDir(), v.ID+".part")
 	if _, err := os.Stat(part); err != nil {
-		return "", err // the folder was cancelled while this waited: nothing to put by
+		return err // the folder was cancelled while this waited: nothing to put by
 	}
 	dst := filepath.Join(sv.groupDir(v.Group), filepath.FromSlash(v.Name))
 	if err := os.MkdirAll(filepath.Dir(dst), 0o777); err != nil {
-		return "", err
+		return err
 	}
 	if err := os.Rename(part, dst); err != nil {
-		return "", err
+		return err
 	}
-	os.Remove(filepath.Join(sv.uploadDir(), v.ID+".json"))
-	ug, ok := sv.readGroup(v.Group)
+	v.Done, v.Updated = true, time.Now()
+	if err := sv.writeDone(v); err != nil {
+		return err
+	}
+	return sv.fileGroup(v.Group, uploadGroup{Group: v.Group, Kind: v.Kind, GroupFiles: v.GroupFiles})
+}
+
+// retryGroup moves folder g into the import folder if it's all in: for
+// when that failed as its last file was put by.
+func (sv *Server) retryGroup(g string) error {
+	defer sv.ups.lock("group " + g)()
+	if _, err := os.Stat(sv.groupDir(g)); err != nil {
+		return nil // moved already, or cancelled
+	}
+	ug, ok := sv.readGroup(g)
 	if !ok {
-		ug = uploadGroup{Group: v.Group, Kind: v.Kind, GroupFiles: v.GroupFiles}
+		return nil
 	}
-	if sv.groupCount(v.Group) < ug.GroupFiles {
-		return "", nil
+	return sv.fileGroup(g, ug)
+}
+
+// fileGroup moves folder g into the import folder if all its files are
+// in, and gives each of their <id>.done the folder's path there. ug is
+// the group, if its .group is gone. (Called with the group's lock held.)
+func (sv *Server) fileGroup(g string, ug uploadGroup) error {
+	if rec, ok := sv.readGroup(g); ok {
+		ug = rec
+	}
+	if sv.groupCount(g) < ug.GroupFiles {
+		return nil
 	}
 	dir := sv.targetDir(ug.Kind)
 	if err := os.MkdirAll(dir, 0o777); err != nil {
-		return "", err
+		return err
 	}
-	ents, err := os.ReadDir(sv.groupDir(v.Group))
+	ents, err := os.ReadDir(sv.groupDir(g))
 	if err != nil {
-		return "", err
+		return err
 	}
 	var last string
 	// So two finishing can't both find a name free:
 	defer sv.ups.lock("finish")()
 	for _, e := range ents { // the folder (one, unless the client sent several)
 		to := freeName(dir, e.Name(), e.IsDir())
-		if err := os.Rename(filepath.Join(sv.groupDir(v.Group), e.Name()), to); err != nil {
-			return "", err
+		if err := os.Rename(filepath.Join(sv.groupDir(g), e.Name()), to); err != nil {
+			return err
 		}
 		sv.uploaded(to)
 		last = to
 	}
-	os.Remove(sv.groupDir(v.Group))
-	os.Remove(sv.groupFile(v.Group))
-	sv.markDone(v.uploadMeta, last)
-	return last, nil
+	os.Remove(sv.groupDir(g))
+	os.Remove(sv.groupFile(g))
+	sv.eachDone(func(d uploadView) {
+		if d.Group == g && d.Path == "" {
+			d.Path, d.GroupDone = last, 0
+			sv.writeDone(d)
+		}
+	})
+	return nil
+}
+
+// forgetPutBy forgets the files of folder g that were put by, now it's
+// gone: they weren't filed after all.
+func (sv *Server) forgetPutBy(g string) {
+	sv.eachDone(func(d uploadView) {
+		if d.Group == g && d.Path == "" {
+			os.Remove(sv.doneFile(d.ID))
+		}
+	})
 }
 
 // addGroups adds to a list of unfinished uploads how far each folder has
@@ -218,11 +263,13 @@ func (sv *Server) sweepGroups() {
 	for _, e := range ents {
 		if g, ok := strings.CutSuffix(e.Name(), ".group"); ok && validUploadID(g) && !live[g] {
 			sv.cancelGroup(g)
+			continue
 		}
 		if g, ok := strings.CutSuffix(e.Name(), ".d"); ok && validUploadID(g) && !live[g] {
 			unlock := sv.ups.lock("group " + g) // not while a file of it is put by
 			if _, ok := sv.readGroup(g); !ok {
 				os.RemoveAll(sv.groupDir(g))
+				sv.forgetPutBy(g)
 			}
 			unlock()
 		}
@@ -249,6 +296,6 @@ func (sv *Server) cancelGroup(g string) bool {
 	}
 	os.RemoveAll(sv.groupDir(g))
 	os.Remove(sv.groupFile(g))
-	sv.forgetFinished(g)
+	sv.forgetPutBy(g)
 	return true
 }

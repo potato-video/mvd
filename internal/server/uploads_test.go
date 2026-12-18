@@ -4,8 +4,10 @@ package server
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"net/http"
 	"os"
@@ -74,8 +76,8 @@ func TestUploadInPieces(t *testing.T) {
 	if err != nil || !bytes.Equal(got, data) {
 		t.Fatalf("finished file: %v, %d bytes", err, len(got))
 	}
-	if ents, _ := os.ReadDir(filepath.Join(dir, ".uploads")); len(ents) != 1 || ents[0].Name() != "done" {
-		t.Errorf("left behind in .uploads: %v", ents) // (done: finished ones, remembered)
+	if ents, _ := os.ReadDir(filepath.Join(dir, ".uploads")); len(ents) != 1 || ents[0].Name() != u.ID+".done" {
+		t.Errorf("left behind in .uploads: %v", ents) // (<id>.done: finished, remembered)
 	}
 	var list []uploadView
 	ts.json("GET", "/api/uploads", "", &list)
@@ -121,6 +123,224 @@ func TestUploadResumes(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(filepath.Join(dir, "movies", "Dune (2021).mkv")); !bytes.Equal(got, data) {
 		t.Errorf("resumed file differs: %d bytes", len(got))
+	}
+}
+
+// finish asks the server to file an upload, and returns the status and
+// what it says.
+func (ts *testServer) finish(id string) (int, uploadView) {
+	ts.t.Helper()
+	r := ts.do("POST", "/api/uploads/"+id+"/finish", "", nil)
+	defer r.Body.Close()
+	var u uploadView
+	json.NewDecoder(r.Body).Decode(&u)
+	return r.StatusCode, u
+}
+
+// Finishing files an upload once it's all there, and says where it went;
+// asked again, it says the same, and so do GET and another piece. Before
+// it's all there, it says how far it's got.
+func TestUploadFinish(t *testing.T) {
+	ts, dir := uploadServer(t)
+	u := ts.startUpload(`{"name": "Dune (2021).mkv", "size": 6, "kind": "movie"}`, 201)
+	ts.put(u.ID, 0, []byte("dun"))
+	if code, v := ts.finish(u.ID); code != http.StatusConflict || v.Offset != 3 || v.Done {
+		t.Errorf("not all there: %d %+v", code, v)
+	}
+	// The last byte can't be filed (movies/ can't be made): it's kept, and
+	// finishing files it once it can be.
+	testutil.Write(t, filepath.Join(dir, "movies"), "in the way")
+	if code, _, done := ts.put(u.ID, 3, []byte("e!!")); code != http.StatusInternalServerError || done {
+		t.Errorf("filing failed: %d %v", code, done)
+	}
+	if code, _ := ts.finish(u.ID); code != http.StatusInternalServerError {
+		t.Errorf("finish, still in the way: %d", code)
+	}
+	os.Remove(filepath.Join(dir, "movies"))
+	want := filepath.Join(dir, "movies", "Dune (2021).mkv")
+	for i := 0; i < 2; i++ {
+		if code, v := ts.finish(u.ID); code != 200 || !v.Done || v.Path != want {
+			t.Errorf("finish %d: %d %+v", i, code, v)
+		}
+	}
+	var v uploadView
+	if ts.json("GET", "/api/uploads/"+u.ID, "", &v); !v.Done || v.Path != want {
+		t.Errorf("GET: %+v", v)
+	}
+	if code, _, done := ts.put(u.ID, 6, nil); code != 200 || !done {
+		t.Errorf("a piece after: %d %v", code, done)
+	}
+	if code, _ := ts.finish("0123456789abcdef"); code != http.StatusNotFound {
+		t.Errorf("no such upload: %d", code)
+	}
+}
+
+// A folder whose move into the import folder fails isn't lost: finishing
+// its last file again tries again, and so does the sweep.
+func TestUploadFolderMoveFails(t *testing.T) {
+	for _, by := range []string{"finish", "sweep"} {
+		t.Run(by, func(t *testing.T) {
+			ts, dir := uploadServer(t)
+			const g = "00112233aabbccdd"
+			start := func(name string) uploadView {
+				return ts.startUpload(fmt.Sprintf(`{"name": %q, "size": 2, "kind": "tv", "group": %q, "group_files": 2}`, name, g), 201)
+			}
+			a, b := start("Show S01/E01.mkv"), start("Show S01/E02.mkv")
+			ts.put(a.ID, 0, []byte("aa"))
+			testutil.Write(t, filepath.Join(dir, "tv"), "in the way")
+			if code, _, _ := ts.put(b.ID, 0, []byte("bb")); code != http.StatusInternalServerError {
+				t.Errorf("move failed: %d", code)
+			}
+			os.Remove(filepath.Join(dir, "tv"))
+			if by == "finish" {
+				if code, v := ts.finish(b.ID); code != 200 || v.Path == "" {
+					t.Errorf("finish again: %d %+v", code, v)
+				}
+			} else {
+				ts.sv.sweepUploads()
+			}
+			want := filepath.Join(dir, "tv", "Show S01")
+			if _, err := os.Stat(filepath.Join(want, "E02.mkv")); err != nil {
+				t.Fatal(err)
+			}
+			var v uploadView
+			if ts.json("GET", "/api/uploads/"+a.ID, "", &v); !v.Done || v.Path != want {
+				t.Errorf("the first file: %+v", v)
+			}
+		})
+	}
+}
+
+// A file put by in its folder with no record of it (put by before there
+// were <id>.done records, or one forgotten after a week while the folder
+// waits) is still found there when it's started again, not sent twice.
+func TestUploadFolderPutByNoRecord(t *testing.T) {
+	ts, dir := uploadServer(t)
+	const g = "00112233aabbccdd"
+	body := func(name string) string {
+		return fmt.Sprintf(`{"name": %q, "size": 2, "group": %q, "group_files": 2}`, name, g)
+	}
+	a := ts.startUpload(body("Show S01/E01.mkv"), 201)
+	ts.put(a.ID, 0, []byte("aa"))
+	os.Remove(filepath.Join(dir, ".uploads", a.ID+".done"))
+	if v := ts.startUpload(body("Show S01/E01.mkv"), 200); !v.Done || v.GroupDone != 1 {
+		t.Errorf("again: %+v", v)
+	}
+}
+
+// The last byte still files an upload, as clients from before the finish
+// step expect; finishing after that says where it went, and files nothing
+// twice.
+func TestUploadFinishAfterLastByte(t *testing.T) {
+	ts, dir := uploadServer(t)
+	u := ts.startUpload(`{"name": "A.mkv", "size": 3}`, 201)
+	if code, _, done := ts.put(u.ID, 0, []byte("aaa")); code != 200 || !done {
+		t.Fatalf("last byte: %d %v", code, done)
+	}
+	if code, v := ts.finish(u.ID); code != 200 || v.Path != filepath.Join(dir, "A.mkv") {
+		t.Errorf("finish after: %d %+v", code, v)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "A (2).mkv")); err == nil {
+		t.Error("filed twice")
+	}
+}
+
+// An upload with every byte in that couldn't be filed, whose client has
+// gone, is filed by the sweep once it can be, rather than thrown away
+// after a week.
+func TestSweepFilesComplete(t *testing.T) {
+	ts, dir := uploadServer(t)
+	u := ts.startUpload(`{"name": "A.mkv", "size": 3, "kind": "movie"}`, 201)
+	testutil.Write(t, filepath.Join(dir, "movies"), "in the way")
+	if code, _, _ := ts.put(u.ID, 0, []byte("aaa")); code != http.StatusInternalServerError {
+		t.Fatalf("filing failed: %d", code)
+	}
+	ts.sv.sweepUploads()
+	if _, err := os.Stat(filepath.Join(dir, ".uploads", u.ID+".part")); err != nil {
+		t.Errorf("swept away while it couldn't be filed: %v", err)
+	}
+	os.Remove(filepath.Join(dir, "movies"))
+	ts.sv.sweepUploads()
+	if got, _ := os.ReadFile(filepath.Join(dir, "movies", "A.mkv")); string(got) != "aaa" {
+		t.Errorf("not filed by the sweep: %q", got)
+	}
+	var v uploadView
+	if ts.json("GET", "/api/uploads/"+u.ID, "", &v); !v.Done {
+		t.Errorf("GET after: %+v", v)
+	}
+}
+
+// crc32c is a piece's Upload-Checksum.
+func crc32c(b []byte) string {
+	h := crc32.New(crc32.MakeTable(crc32.Castagnoli))
+	h.Write(b)
+	return "crc32c " + base64.StdEncoding.EncodeToString(h.Sum(nil))
+}
+
+// putSum sends a piece with an Upload-Checksum, and returns the status and
+// the offset the server says it has.
+func (ts *testServer) putSum(id string, offset int64, body io.Reader, length int64, sum string) (int, int64) {
+	ts.t.Helper()
+	req, _ := http.NewRequest("PATCH", ts.hs.URL+"/api/uploads/"+id, body)
+	req.ContentLength = length
+	req.Header.Set("Upload-Offset", fmt.Sprint(offset))
+	req.Header.Set("Upload-Checksum", sum)
+	r, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, -1 // cut short
+	}
+	defer r.Body.Close()
+	var u uploadView
+	json.NewDecoder(r.Body).Decode(&u)
+	return r.StatusCode, u.Offset
+}
+
+// With Upload-Checksum, a piece is kept only if it all arrives and matches:
+// one that doesn't is thrown away, and the answer says where to send it
+// from again. A checksum of a kind the server doesn't know is refused.
+func TestUploadChecksum(t *testing.T) {
+	ts, dir := uploadServer(t)
+	ts.sv.cfg.UploadBuffer = 2 // so a piece is written in several goes
+	data := []byte("0123456789")
+	u := ts.startUpload(`{"name": "A.mkv", "size": 10}`, 201)
+	part := filepath.Join(dir, ".uploads", u.ID+".part")
+	size := func() int64 { st, _ := os.Stat(part); return st.Size() }
+
+	if code, off := ts.putSum(u.ID, 0, bytes.NewReader(data[:5]), 5, crc32c(data[:5])); code != 200 || off != 5 {
+		t.Fatalf("good piece: %d %d", code, off)
+	}
+	if code, off := ts.putSum(u.ID, 5, bytes.NewReader([]byte("5678X")), 5, crc32c(data[5:])); code != statusChecksumMismatch || off != 5 || size() != 5 {
+		t.Errorf("bad piece: %d, offset %d, %d bytes kept", code, off, size())
+	}
+	// A piece cut short: 3 of its 5 bytes arrive, then the connection goes.
+	pr, pw := io.Pipe()
+	go ts.putSum(u.ID, 5, pr, 5, crc32c(data[5:]))
+	pw.Write(data[5:8])
+	waitFor := func(n int64) bool {
+		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			if size() == n {
+				return true
+			}
+		}
+		return false
+	}
+	if !waitFor(8) {
+		t.Fatalf("the cut piece never arrived: %d bytes", size())
+	}
+	pw.CloseWithError(io.ErrUnexpectedEOF)
+	waitFor(5)
+	var v uploadView
+	if ts.json("GET", "/api/uploads/"+u.ID, "", &v); v.Offset != 5 || size() != 5 {
+		t.Errorf("a piece cut short was kept: offset %d, %d bytes", v.Offset, size())
+	}
+	if code, _ := ts.putSum(u.ID, 5, bytes.NewReader(data[5:]), 5, "md5 AAAA"); code != http.StatusBadRequest {
+		t.Errorf("unknown checksum: %d", code)
+	}
+	if code, off := ts.putSum(u.ID, 5, bytes.NewReader(data[5:]), 5, crc32c(data[5:])); code != 200 || off != 10 {
+		t.Fatalf("last piece: %d %d", code, off)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "A.mkv")); !bytes.Equal(got, data) {
+		t.Errorf("filed: %q", got)
 	}
 }
 
@@ -280,6 +500,12 @@ func TestUploadPreallocated(t *testing.T) {
 	if code, off, _ := ts.put(u.ID, 6000, data[6000:]); code != http.StatusConflict || off != 5000 {
 		t.Errorf("wrong offset: %d %d", code, off)
 	}
+	if code, off := ts.putSum(u.ID, 5000, bytes.NewReader(data[5000:6000]), 1000, crc32c(data[:1000])); code != statusChecksumMismatch || off != 5000 {
+		t.Errorf("bad piece: %d %d", code, off)
+	}
+	if v := ts.startUpload(`{"name": "Pre.mkv", "size": 12000, "fingerprint": "pre"}`, 200); v.Offset != 5000 {
+		t.Errorf("bad piece counted: %+v", v)
+	}
 	if code, _, done := ts.put(u.ID, 5000, data[5000:]); code != 200 || !done {
 		t.Fatalf("rest: %d %v", code, done)
 	}
@@ -335,8 +561,8 @@ func TestUploadFolder(t *testing.T) {
 			t.Errorf("%s: %q", p, got)
 		}
 	}
-	if ents, _ := os.ReadDir(filepath.Join(dir, ".uploads")); len(ents) != 1 || ents[0].Name() != "done" {
-		t.Errorf("left behind: %v", ents)
+	if ents, _ := os.ReadDir(filepath.Join(dir, ".uploads")); len(ents) != 3 || !strings.HasSuffix(ents[0].Name(), ".done") {
+		t.Errorf("left behind: %v", ents) // a <id>.done for each file
 	}
 	if again := start(order[0], 200); !again.Done || !again.Already || again.Path != filepath.Join(dir, "tv", "Severance S01") {
 		t.Errorf("the folder again: %+v", again)
@@ -399,7 +625,7 @@ func TestUploadFolderCancelWhileFinishing(t *testing.T) {
 	if code := <-cancelled; code != http.StatusNoContent {
 		t.Fatalf("cancel: %d", code)
 	}
-	if _, err := ts.sv.finishInGroup(b); err == nil {
+	if err := ts.sv.finishInGroup(b); err == nil {
 		t.Error("a file of a cancelled folder was put by")
 	}
 	if ents, _ := os.ReadDir(filepath.Join(dir, ".uploads")); len(ents) != 0 {

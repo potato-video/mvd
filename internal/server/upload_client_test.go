@@ -119,6 +119,128 @@ func TestUploadClientLostDone(t *testing.T) {
 	}
 }
 
+// damage flips a byte in every other piece, as a bad router or a cache
+// might: the bytes all arrive, but not as sent.
+type damage struct{ n, damaged int }
+
+func (d *damage) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method == "PATCH" {
+		if d.n++; d.n%2 == 1 {
+			b, _ := io.ReadAll(r.Body)
+			b[len(b)/2] ^= 0xff
+			r = r.Clone(r.Context())
+			r.Body = io.NopCloser(bytes.NewReader(b))
+			d.damaged++
+		}
+	}
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+// A piece that arrives damaged doesn't match its checksum: the server
+// throws it away and the client sends it again, so what's filed is what
+// was sent.
+func TestUploadClientDamaged(t *testing.T) {
+	ts, dir := uploadServer(t)
+	data := make([]byte, 20000)
+	for i := range data {
+		data[i] = byte(i * 7)
+	}
+	src := filepath.Join(t.TempDir(), "Dune (2021).mkv")
+	os.WriteFile(src, data, 0o644)
+	items, _ := upload.Plan([]string{src})
+	tr := &damage{}
+	c := &upload.Client{Base: ts.hs.URL, HTTP: &http.Client{Transport: tr}, Piece: 7000, Wait: time.Millisecond}
+	var notes []string
+	c.Progress = func(p upload.Progress) {
+		if p.Note != "" {
+			notes = append(notes, p.Note)
+		}
+	}
+	if err := c.Send(items[0], "movie"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "movies", "Dune (2021).mkv")); !bytes.Equal(got, data) {
+		t.Errorf("filed %d bytes, not as sent", len(got))
+	}
+	if tr.damaged != 3 || len(notes) != 3 || !strings.Contains(notes[0], "damaged") {
+		t.Errorf("%d damaged; notes %q", tr.damaged, notes)
+	}
+}
+
+// lateLast sends the last piece whole but says the connection went, and
+// holds the request open, so the server has every byte but hasn't filed
+// the file yet when the client asks where it got to. It lets the request
+// end when the client next does more than ask.
+type lateLast struct {
+	dir     string
+	release chan struct{}
+	held    bool
+}
+
+func (l *lateLast) RoundTrip(r *http.Request) (*http.Response, error) {
+	if l.held && r.Method != "GET" {
+		l.held = false
+		close(l.release)
+	}
+	if r.Method != "PATCH" || l.release != nil {
+		return http.DefaultTransport.RoundTrip(r)
+	}
+	l.release, l.held = make(chan struct{}), true
+	data, _ := io.ReadAll(r.Body)
+	r2 := r.Clone(r.Context())
+	r2.ContentLength = -1 // chunked, so the server waits to hear it's ended
+	r2.Body = io.NopCloser(io.MultiReader(bytes.NewReader(data), &waitFor{l.release}))
+	go func() {
+		if resp, err := http.DefaultTransport.RoundTrip(r2); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		parts, _ := filepath.Glob(filepath.Join(l.dir, ".uploads", "*.part"))
+		if len(parts) == 1 {
+			if st, err := os.Stat(parts[0]); err == nil && st.Size() == int64(len(data)) {
+				break
+			}
+		}
+	}
+	return nil, errors.New("connection reset")
+}
+
+type waitFor struct{ ch chan struct{} }
+
+func (w *waitFor) Read([]byte) (int, error) { <-w.ch; return 0, io.EOF }
+
+// When the server has all of a file but is still filing it as the client
+// asks where it got to, the client waits to hear it's done, rather than
+// counting it sent while it may not be (the filing could yet fail).
+func TestUploadClientLateLast(t *testing.T) {
+	ts, dir := uploadServer(t)
+	src := filepath.Join(t.TempDir(), "Dune (2021).mkv")
+	os.WriteFile(src, bytes.Repeat([]byte("x"), 5000), 0o644)
+	items, err := upload.Plan([]string{src})
+	if err != nil || len(items) != 1 {
+		t.Fatal(items, err)
+	}
+	tr := &lateLast{dir: dir}
+	defer func() {
+		if tr.held {
+			close(tr.release)
+		}
+	}()
+	c := &upload.Client{Base: ts.hs.URL, HTTP: &http.Client{Transport: tr}, Wait: time.Millisecond}
+	done := false
+	c.Progress = func(p upload.Progress) { done = done || p.Done }
+	if err := c.Send(items[0], "movie"); err != nil {
+		t.Fatal(err)
+	}
+	if !done {
+		t.Error("Send returned without hearing the file was done")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "movies", "Dune (2021).mkv")); err != nil {
+		t.Errorf("not filed when Send returned: %v", err)
+	}
+}
+
 // The upload client (mvd upload) sends a file and a folder over a
 // connection that keeps dropping, and they arrive whole; sent again, it
 // all counts as in already.
