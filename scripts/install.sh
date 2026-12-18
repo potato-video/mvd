@@ -2,9 +2,10 @@
 # Installs mvd from its latest release, or updates it: fetches the build for
 # this machine, asks where the videos are and for a TMDB key, writes the
 # config, and sets mvd up as a service (OpenWRT, Alpine and other OpenRC
-# systems, and Linux with systemd).
+# systems, Linux with systemd, and macOS with launchd).
 #
 #   wget -O install.sh https://potato.video/install.sh && sh install.sh
+#   curl -fsSLO https://potato.video/install.sh && sh install.sh     (a Mac)
 #
 # Run again later, it updates mvd and leaves the config alone. It's the
 # setup guides' steps (docs/SETUP_OPENWRT.md, docs/SETUP_ALPINE.md), so read
@@ -61,20 +62,32 @@ elf_endian() {
 	fi
 }
 
-# Which build: mvd-linux-ARCH.
-[ "$(uname -s)" = Linux ] || die "the release builds are for Linux. Elsewhere, build mvd yourself: see the README"
-case $(uname -m) in
+# Which build: mvd-OS-ARCH.
+case $(uname -s) in
+Linux) os=linux ;;
+Darwin) os=darwin ;;
+*) die "the release builds are for Linux and macOS. Elsewhere, build mvd yourself: see the README" ;;
+esac
+machine=$(uname -m)
+# A shell under Rosetta says x86_64 on Apple silicon: take the native build.
+if [ "$os" = darwin ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then
+	machine=arm64
+fi
+case $machine in
 x86_64 | amd64) arch=amd64 ;;
 aarch64 | arm64) arch=arm64 ;;
 armv6* | armv7* | armv8l) arch=arm ;;
 mips)
 	if [ "$(elf_endian)" = 1 ]; then arch=mipsle; else arch=mips; fi
 	;;
-*) die "no release build for $(uname -m). Build mvd yourself: see the README" ;;
 esac
+[ -n "${arch-}" ] || die "no release build for $(uname -s) on $machine. Build mvd yourself: see the README"
+build=mvd-$os-$arch
 
 # Which service, as mvd setup service decides it.
-if [ -f /etc/openwrt_release ]; then
+if [ "$os" = darwin ]; then
+	kind=launchd
+elif [ -f /etc/openwrt_release ]; then
 	kind=procd
 elif [ -x /sbin/openrc-run ]; then
 	kind=openrc
@@ -99,6 +112,10 @@ systemd)
 	[ "$uid" != 0 ] || die "run this as the user mvd should run as, not root: it becomes a systemd user service"
 	home=$HOME
 	;;
+launchd)
+	[ "$uid" != 0 ] || die "run this as the user mvd should run as, not root: it becomes a LaunchAgent"
+	home=$HOME
+	;;
 none) home=$HOME ;;
 esac
 config=$home/.config/mvd/config.toml
@@ -120,8 +137,13 @@ if [ -f "$config" ]; then
 	update=1
 	say "mvd is set up here already ($config): updating it, and leaving the config alone."
 	bin=$(command -v mvd || true)
+	# Where this script puts it, which a Mac's PATH may not have.
+	[ -n "$bin" ] || [ ! -x "$HOME/.local/bin/mvd" ] || bin=$HOME/.local/bin/mvd
 	[ -n "$bin" ] || die "there's a config but no mvd on the PATH. Put the new build where the old one was by hand"
 	bin=$(readlink -f "$bin")
+	case $bin in
+	*/Cellar/*) die "this mvd is Homebrew's: update it with brew upgrade mvd" ;;
+	esac
 else
 	update=
 	say "This sets up mvd, a small server for your own movie and TV collection."
@@ -130,6 +152,8 @@ else
 	video=${MVD_VIDEO_DIR-}
 	if [ -n "$drive" ]; then
 		default=$drive/video
+	elif [ "$kind" = launchd ]; then
+		default=$HOME/Movies/mvd
 	elif [ "$kind" = systemd ] || [ "$kind" = none ]; then
 		default=$HOME/video
 	else
@@ -182,6 +206,7 @@ else
 	procd) say "  service   /etc/init.d/mvd (procd)" ;;
 	openrc) say "  service   /etc/init.d/mvd (OpenRC), running as the user mvd" ;;
 	systemd) say "  service   a systemd user service, running as $(id -un)" ;;
+	launchd) say "  service   a LaunchAgent, running as $(id -un) while you're logged in" ;;
 	none) say "  service   none: no init system this script knows" ;;
 	esac
 	if [ -z "${MVD_YES-}" ]; then
@@ -193,15 +218,20 @@ fi
 # Fetch the build beside where it goes, check it, and move it into place: a
 # running mvd keeps the old file until it restarts.
 say
-say "Fetching mvd-linux-$arch..."
+say "Fetching $build..."
 mkdir -p "$(dirname "$bin")"
 new=$bin.new
 trap 'rm -f "$new" "$new.sums"' EXIT
-fetch "$RELEASE/mvd-linux-$arch" "$new"
+fetch "$RELEASE/$build" "$new"
 if have sha256sum; then
+	sum256() { sha256sum "$1"; }
+elif have shasum; then
+	sum256() { shasum -a 256 "$1"; }
+fi
+if have sum256; then
 	fetch "$RELEASE/SHA256SUMS" "$new.sums"
-	want=$(awk -v f="mvd-linux-$arch" '$2 == f || $2 == "*" f { print $1 }' "$new.sums")
-	got=$(sha256sum "$new" | awk '{ print $1 }')
+	want=$(awk -v f="$build" '$2 == f || $2 == "*" f { print $1 }' "$new.sums")
+	got=$(sum256 "$new" | awk '{ print $1 }')
 	[ -n "$want" ] && [ "$want" = "$got" ] || die "the download doesn't match its checksum"
 fi
 chmod +x "$new"
@@ -214,6 +244,7 @@ restart() {
 	procd) /etc/init.d/mvd restart ;;
 	openrc) rc-service mvd restart ;;
 	systemd) systemctl --user restart mvd ;;
+	launchd) launchctl kickstart -k "gui/$uid/local.mvd.server" ;;
 	none) say "Restart mvd server to run the new build." ;;
 	esac
 }
@@ -285,6 +316,13 @@ systemd)
 	lingering=
 	if loginctl enable-linger "$(id -un)" 2>/dev/null; then lingering=1; fi
 	;;
+launchd)
+	plist=$HOME/Library/LaunchAgents/local.mvd.server.plist
+	mkdir -p "$(dirname "$plist")" "$HOME/Library/Logs"
+	"$bin" setup service >"$plist"
+	launchctl bootout "gui/$uid/local.mvd.server" 2>/dev/null || true
+	launchctl bootstrap "gui/$uid" "$plist"
+	;;
 esac
 
 # Where it answers.
@@ -292,6 +330,9 @@ addr=
 if [ "$kind" = procd ]; then addr=$(uci -q get network.lan.ipaddr 2>/dev/null || true); fi
 if [ -z "$addr" ] && have ip; then
 	addr=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+fi
+if [ -z "$addr" ] && [ "$os" = darwin ]; then
+	addr=$(ipconfig getifaddr "$(route -n get default 2>/dev/null | awk '/interface:/ { print $2 }')" 2>/dev/null || true)
 fi
 [ -n "$addr" ] || addr=this-machine
 
@@ -318,6 +359,17 @@ systemd)
 		say "  It runs while you're logged in. To start it at boot and keep it running:"
 		say "    sudo loginctl enable-linger $(id -un)"
 	fi
+	;;
+launchd)
+	say "  It runs while you're logged in and the Mac is awake. Its log is"
+	say "  ~/Library/Logs/mvd.log."
+	case $video in
+	/Volumes/*) say "  macOS may ask to let mvd read the drive: allow it." ;;
+	esac
+	case :$PATH: in
+	*:"$(dirname "$bin")":*) ;;
+	*) say "  To run mvd's commands, add $(dirname "$bin") to your PATH." ;;
+	esac
 	;;
 esac
 say "  Anyone on your network can use it. To ask for a token, see mvd setup token."

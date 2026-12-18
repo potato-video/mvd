@@ -104,16 +104,20 @@ publishes `dist/` as the tag's GitHub release.
 
 - **What's in it:** `mvd-linux-ARCH` for `mips` and `mipsle` (software
   floating point), `arm` (ARMv6 and up, so every Pi), `arm64` and `amd64`,
-  with `SHA256SUMS` and the installer. The builds are `webui files`, without
+  and `mvd-darwin-ARCH` for `arm64` and `amd64`, with `SHA256SUMS` and the
+  installer. The builds are `webui files`, without
   `downloads` or `unpack`: see the decision log.
 - **The installer** is `scripts/install.sh`, plain `sh` (BusyBox's and
-  dash), which potato.video serves too. It picks the build from `uname -m`
-  (and `/bin/sh`'s ELF header, for which MIPS), checks it against
-  `SHA256SUMS`, and does what the setup guides do by hand: the binary on the
-  drive beside the library on OpenWRT and OpenRC, the config from
-  `mvd setup config` with the answers put in, the service from
-  `mvd setup service` (and lingering turned on, for systemd's user
-  service). With a config already there it only replaces the
+  dash, and macOS's), which potato.video serves too. It picks the build
+  from `uname -s` and `uname -m` (and `/bin/sh`'s ELF header, for which
+  MIPS; on a Mac, `hw.optional.arm64`, as a shell under Rosetta says
+  x86_64), checks it against `SHA256SUMS` (`sha256sum` or `shasum`), and
+  does what the setup guides do by hand: the binary on the drive beside
+  the library on OpenWRT and OpenRC, the config from `mvd setup config`
+  with the answers put in, the service from `mvd setup service` (and
+  lingering turned on, for systemd's user service; on a Mac, a LaunchAgent
+  in `~/Library/LaunchAgents`, loaded with `launchctl bootstrap`). It won't
+  update an mvd that Homebrew installed. With a config already there it only replaces the
   binary and restarts. Its questions can be answered ahead in the
   environment (`MVD_VIDEO_DIR`, `MVD_TMDB_KEY`, `MVD_YES`), and
   `MVD_RELEASE_URL` points it at other builds: `make release`, serve

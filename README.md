@@ -81,21 +81,29 @@ Measured on the GL-AR750S (a 775 MHz MIPS chip, 128 MB of RAM):
 
 ## Install
 
-On Linux (an OpenWRT router, a Raspberry Pi, a server), the installer does
-it all. Run it on the machine mvd is for:
+On Linux (an OpenWRT router, a Raspberry Pi, a server) and on a Mac, the
+installer does it all. Run it on the machine mvd is for:
 
 ```bash
 wget -O install.sh https://potato.video/install.sh && sh install.sh
+```
+
+A Mac has `curl` rather than `wget`:
+
+```bash
+curl -fsSLO https://potato.video/install.sh && sh install.sh
 ```
 
 It fetches the [latest release](https://github.com/potato-video/mvd/releases/latest)'s
 build for the machine, asks where your videos are and for a TMDB key,
 writes the config and sets mvd up as a service. Run it again later to
 update mvd. On a router, mount the drive first
-(see [the OpenWRT guide](docs/SETUP_OPENWRT.md#mount-the-drive)).
+(see [the OpenWRT guide](docs/SETUP_OPENWRT.md#mount-the-drive)). On a
+Mac, mvd is a LaunchAgent: it runs while you're logged in and the Mac is
+awake, and logs to `~/Library/Logs/mvd.log`.
 
 The release builds have the web UI and uploads. For the other
-[optional parts](#optional-parts), or for a Mac, build mvd yourself. It needs Go
+[optional parts](#optional-parts), build mvd yourself. It needs Go
 1.24 or later and nothing else (no cgo, no other modules), and it
 cross-compiles from any machine.
 
@@ -131,7 +139,7 @@ runs on, with this mvd's path filled in:
   for a Pi with
   `make router ROUTER='CGO_ENABLED=0 GOOS=linux GOARCH=arm64' ROUTER_OUT=mvd-linux-arm64`
   (or `GOARCH=arm GOARM=7` for 32-bit).
-- **macOS:** a LaunchAgent.
+- **macOS:** a LaunchAgent, as the installer sets up.
 - **Anything else:** run `mvd server` however you start long-running
   programs. It only needs its config file and the library.
 

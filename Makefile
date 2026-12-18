@@ -82,24 +82,26 @@ arm64:
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(BUILD) -o mvd-linux-arm64 ./cmd/mvd
 
 
-# What a release holds, in dist/: a build for each kind of machine, the
-# installer (scripts/install.sh, which fetches them) and their checksums.
-# The builds have the website and uploads but not downloads or unpack: for
-# downloads, build mvd yourself. .github/workflows/release.yml runs this for
-# a v* tag.
+# What a release holds, in dist/: a build for each kind of machine (Linux,
+# and macOS), the installer (scripts/install.sh, which fetches them) and
+# their checksums. The builds have the website and uploads but not downloads
+# or unpack: for downloads, build mvd yourself.
+# .github/workflows/release.yml runs this for a v* tag.
 RELEASE_FEATURES := webui files
-RELEASE_TARGETS  := mips mipsle arm arm64 amd64
-goenv_mips   := GOARCH=mips GOMIPS=softfloat
-goenv_mipsle := GOARCH=mipsle GOMIPS=softfloat
-goenv_arm    := GOARCH=arm GOARM=6
-goenv_arm64  := GOARCH=arm64
-goenv_amd64  := GOARCH=amd64
+RELEASE_TARGETS  := linux-mips linux-mipsle linux-arm linux-arm64 linux-amd64 darwin-arm64 darwin-amd64
+goenv_linux-mips   := GOOS=linux GOARCH=mips GOMIPS=softfloat
+goenv_linux-mipsle := GOOS=linux GOARCH=mipsle GOMIPS=softfloat
+goenv_linux-arm    := GOOS=linux GOARCH=arm GOARM=6
+goenv_linux-arm64  := GOOS=linux GOARCH=arm64
+goenv_linux-amd64  := GOOS=linux GOARCH=amd64
+goenv_darwin-arm64 := GOOS=darwin GOARCH=arm64
+goenv_darwin-amd64 := GOOS=darwin GOARCH=amd64
 
 release:
 	rm -rf dist && mkdir dist
-	$(foreach t,$(RELEASE_TARGETS),CGO_ENABLED=0 GOOS=linux $(goenv_$(t)) $(GO) build -trimpath -ldflags='$(LDFLAGS)' -tags '$(RELEASE_FEATURES)' -o dist/mvd-linux-$(t) ./cmd/mvd &&) true
+	$(foreach t,$(RELEASE_TARGETS),CGO_ENABLED=0 $(goenv_$(t)) $(GO) build -trimpath -ldflags='$(LDFLAGS)' -tags '$(RELEASE_FEATURES)' -o dist/mvd-$(t) ./cmd/mvd &&) true
 	cp scripts/install.sh dist/
-	cd dist && (sha256sum mvd-linux-* 2>/dev/null || shasum -a 256 mvd-linux-*) > SHA256SUMS
+	cd dist && (sha256sum mvd-* 2>/dev/null || shasum -a 256 mvd-*) > SHA256SUMS
 
 # Every combination of features: none, webui, files, webui+files, ... (Pure make:
 # macOS's make 3.81 treats a # inside $(shell ...) as a comment.)
@@ -125,5 +127,5 @@ sizes:
 	rm -rf $$d
 
 clean:
-	rm -f mvd mvd-linux-*
+	rm -f mvd mvd-linux-* mvd-darwin-*
 	rm -rf dist
