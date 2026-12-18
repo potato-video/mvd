@@ -2,6 +2,7 @@ package mdns
 
 import (
 	"encoding/binary"
+	"math"
 	"net"
 	"runtime"
 	"strings"
@@ -408,13 +409,19 @@ func TestQueryWorkIsCapped(t *testing.T) {
 	for len(msg) < 9000-6 {
 		msg = append(msg, 0xC0, 12, 0, 12, 0, 1)
 	}
-	r := newRig(svc)
+	// TotalAlloc counts the whole process, other tests' goroutines too, so
+	// take the least of a few goes (each on a fresh rig): noise only adds.
 	measure := func(q []byte) uint64 {
-		var before, after runtime.MemStats
-		runtime.ReadMemStats(&before)
-		r.packet(r.now, r.lan, browser, false, q)
-		runtime.ReadMemStats(&after)
-		return after.TotalAlloc - before.TotalAlloc
+		least := uint64(math.MaxUint64)
+		for range 5 {
+			r := newRig(svc)
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			r.packet(r.now, r.lan, browser, false, q)
+			runtime.ReadMemStats(&after)
+			least = min(least, after.TotalAlloc-before.TotalAlloc)
+		}
+		return least
 	}
 	if n := measure(msg); n > 1<<10 {
 		t.Errorf("a query packet cost %d bytes", n)
