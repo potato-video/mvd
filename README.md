@@ -5,46 +5,51 @@ and watching your own video collection. It's built to run on a potato: the
 reference machine is a 2018 GL.iNet GL-AR750S travel router (a 775 MHz single core MIPS chip, 128 MB of RAM) with a hard drive plugged into its single USB 2.0 port,
 formatted exFAT so it can also go straight into a Mac or a PC. 
 
-## Why it exists
+## What it's for
 
-- **On the road.** Put mvd on a travel router with an external drive, and
-  you have a box of movies and TV for car trips and hotel rooms, where Wi-Fi
-  is slow, expensive or missing. The family connects to the router and each can
-  watche from a tablet, a laptop or an Apple TV, with no internet needed.
-- **At home.** Put it on the router you already run, with a drive full of
+Home media servers like Plex, Kodi or Jellyfin are all great, but they do a
+_lot_ and usually require a dedicated machine to run them on. I built mvd to
+be a one small binary with no required dependencies, using a few MB of memory
+and minimal CPU. That means I can install it on the router itself, or some $30
+potato, and that always comes first.
+
+It doesn't want to manage your music (use mpd), podcasts, photos or anything else. 
+It just does video (movies and TV shows) and makes them look good. Whilst it can
+optionally do transcoding via a web interface, it is designed to work with custom
+apps that do the playback on the old iPad or AppleTV or whatever device you have
+to hand. I hope to produce Android clients soon.
+
+- **At home:** Put it on the router you already have, or a [cheap $30 box](https://www.amazon.com/GL-iNET-GL-MT300N-V2-Repeater-300Mbps-Performance/dp/B073TSK26W), with a USB hard drive full of
   your movies and TV, and you get a friendly way to browse them.
-  Streaming services don't have everything, and what they have can disappear or move to
-  services you don't subscribe to. Your discs may be in a box in a storage
-  unit, but your own copies can still be watched, presented as nicely as any streaming service.
-- **No extra box.** You don't need a dedicated always-on computer (maybe with a
-  fan running all the time) just to serve some video files.
-- **Just video.** mvd doesn't want to manage your music (use mpd), podcasts,
-  photos or anything else. It does movies and TV.
-
-mvd isn't Plex, Kodi or Jellyfin, and isn't trying to be. It has no transcoding,
-no user accounts and no plugins. It sends files as they are and leaves
-decoding to the player. In exchange it's one small binary with no
-dependencies, using a few MB of memory. **Running on a potato comes first.**
-Every feature is weighed against that.
+  Streaming services don't have everything, and what they have can disappear or
+  move to services you don't subscribe to. Your discs may be in a box in a
+  storage unit, but your own copies can still be watched, presented as nicely
+  as any streaming service.
+- **On the road.** If mvd is on a travel router, you have a box of your movies and
+  TV for hotel rooms, where Wi-Fi is slow, expensive or missing. You could even get
+  a 12V to USB car adaptor and run mvd on the travel router so have the family all
+  watching their own videos during a long road trip with no internet needed. 
 
 ## What it does
 
-- **Imports.** Drop files in an `import/` folder (over SMB, by upload,
+- **Imports:** Drop files in an `import/` folder (over SMB, by upload,
   however). mvd works out what each one is, matches it on
-  [TMDB](https://www.themoviedb.org/), renames it into a tidy library, and
-  writes Kodi/Jellyfin-style NFOs and artwork. Your library stays readable
-  by other software and by people.
-- **Serves.** A JSON API, streaming with seeking, subtitles, artwork, and
-  watch progress kept on the server, so any device picks up where another
-  left off.
-- **Up Next.** One list of what to watch: what you're part-way through, the
-  next episode of shows you've started, and what's new.
+  [TMDB](https://www.themoviedb.org/), and puts it in a Kodi/Jellyfin-style
+  library structure with NFOs and artwork.
+- **Serves:** At it's most minimal, mvd just serves a JSON API which allows
+  streaming with seeking, subtitles, artwork, and watch progress kept on the
+  server, so any device picks up where another left off.
 - **Clients.** A web UI built into the server, and native apps for the
-  Apple TV, iPhone and iPad.
-  Any player that opens a URL (VLC, mpv, IINA) can play a file from its
-  `.m3u` link. See [docs/CLIENTS.md](docs/CLIENTS.md).
-  - **Uploads.** Send files to the library from a browser or another machine, resumable after a dropped connection.
-
+  Apple TV, iPhone and iPad. These can play any video format that VLC handles
+  which should cover nearly everything you might have. And of course, subtitle
+  support via embedded data or sidecar `.srt` files work as well.
+- **Web:** An optional component lets mvd run a web server interface for
+  browsing and viewing media. By default, it provides `.m3u` links that
+  apps like VLC, mpv, IINA can play, but it can also, optionally, be built
+  to use ffmpeg for remuxing streams for wider browser support.
+- **Uploads.** Another build option allows files to be added to the library
+  directly from the browser or another machine, resumable after a dropped
+  connection.
 
 ## How light is it?
 
@@ -52,19 +57,14 @@ Measured on the GL-AR750S (a 775 MHz MIPS chip, 128 MB of RAM):
 
 | Build | Binary |
 |---|---|
-| minimal (import, refresh, API, streaming, uploads) | 8.0 MB |
-| + web UI | 10.4 MB |
-| standard (every optional part) | 10.4 MB |
+| minimal (import, refresh, API, streaming, uploads) | 9.4 MB |
+| + web UI | 12.1 MB |
+| standard (every optional part) | 13.0 MB |
 
-- **Memory:** about 8 MB of private memory while running. The Go heap stays
-  at its 4 MB minimum through a library scan, a large import or a 400 MB
-  upload. The total resident size is 13 to 19 MB, but about 8 MB of that is
-  the binary's own code, which the kernel can drop and read back as needed.
-- **CPU:** close to idle while streaming, because files are sent as they are,
-  never transcoded.
-- **Disk:** a library index, a TMDB cache and a watch-progress file, a few MB
-  in total. Uploads are written straight to the drive, never through RAM or
-  `/tmp`.
+- **Memory:** about 8 MB of private memory while running.
+- **CPU:** close to idle, unless you are using the optional remuxing support.
+- **Disk:** The library index, TMDB cache and a watch-progress file only use
+  a few MB in total.
 - **Nothing else:** one static binary, no runtime, no database, no
   dependencies.
 
@@ -116,8 +116,7 @@ make            # mvd for this machine
 ### What you need
 
 - **A machine that's on.** Your router, a Raspberry Pi, a NAS, or your
-  laptop. Linux, macOS and other Unix-likes work. Memory and CPU figures from
-  `mvd status` are Linux only.
+  laptop. Linux, macOS and other Unix-likes work.
 - **A drive for the library.** Any filesystem works. exFAT is fine (it's
   what the reference router uses), and mvd works around its limits.
 - **A TMDB API key.** It's free: see [Getting a TMDB key](#getting-a-tmdb-key).
@@ -188,9 +187,10 @@ A key is free for personal use:
    form: personal, non-commercial use of a home media library is what it's
    for.
 3. Copy either the **API Key** (the short v3 key) or the **API Read Access
-   Token** (the long v4 token) into `api_key`. mvd accepts both.
+   Token** (the long v4 token) into `api_key` in your `config.toml`. mvd
+   accepts both.
 
-TMDB answers are cached under `data_dir` for 30 days, so mvd only asks again
+TMDB responses are cached under `data_dir` for 30 days, so mvd only asks again
 for what's new.
 
 This product uses the TMDB API but is not endorsed or certified by TMDB.
@@ -199,8 +199,11 @@ this notice at the foot of each page, and `mvd version` says it too.
 
 ## The library
 
+Assuming the `video_dir` is set to `/mnt/drive/video` in your `config.toml`,
+mvd arranges things like this:
+
 ```
-video/
+/mnt/drive/video/
   movies/    Title (Year)/Title (Year).mkv
   tv/        Show (Year)/Season 01/Show (Year) - S01E02 - Title.mkv
   import/    drop anything here
@@ -249,7 +252,7 @@ yourself (over SMB, say) and file with `mvd import`.
 | `unpack` | unpacking `.zip` and `.rar` archives on import (and uploading them, with `files`) | +0.2 MB |
 | `remux` | with `webui`, and ffmpeg installed: MKVs repackaged on the fly for browsers that won't open them (Safari) | +0.2 MB |
 
-The features are independent, but `downloads` and `unpack` help get things in,
+The features are independent, but as `downloads` and `unpack` help get things in,
 so without `files` they lose their part of the website and archive uploads,
 and `make` warns. `remux` is for the website, so it does nothing without
 `webui`.
@@ -359,8 +362,6 @@ Apple apps not finding the server.
   and iPad app, and other players.
 - [docs/SERVER_DEVELOPMENT.md](docs/SERVER_DEVELOPMENT.md): working on the
   server, the web UI and the API.
-- [mvd-apple](https://github.com/potato-video/mvd-apple): the Apple apps, a repo of
-  their own: building and working on them.
 - [`api/openapi.yaml`](api/openapi.yaml): the HTTP API, for writing clients.
 
 ## License
